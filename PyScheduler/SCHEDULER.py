@@ -338,6 +338,7 @@ class SchedulerInterface:
         self._last_pdcch_blocked_count = 0
 
         self.last_ue_transmitted_bits = {}
+        self._last_ue_capacity_bits: Dict[int, int] = {}
 
         self.cqi_map: Dict[int, CQIMap] = {}
         self.wb_cqi_upd_interval = 1
@@ -435,10 +436,10 @@ class SchedulerInterface:
         ues_with_pdcch = self._allocate_pdcch(priority_list_filtered)
         self._last_pdcch_blocked_count = len(priority_list_filtered) - len(ues_with_pdcch)
         if not ues_with_pdcch:
-            self._on_pdcch_allocation_failure(priority_list_filtered)
             return self._empty_result()
 
         # ЭТАП 6: PDSCH allocation
+        self._last_ue_capacity_bits = {}
         allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
 
         # ЭТАП 7: Buffer processing
@@ -799,9 +800,6 @@ class SchedulerInterface:
 
         return ues_with_pdcch
 
-    def _on_pdcch_allocation_failure(self, requested_ues: List[Dict]) -> None:
-        """Обработчик для обновления состояния планировщика, если ни один UE не получил PDCCH."""
-
     def _logical_channel_multiplexing(self, tb_size: int, buffer_status_list: List) -> List[SchedulingGrant]:
         """
         Мультиплексирование логических каналов  в пределах одного транспортного 
@@ -923,7 +921,7 @@ class SchedulerInterface:
 
             # @IvanNoritsin: Тут по хорошему должен расчитываться размер транспортного
             # блока (на основе allocated_rbs и MCS), но пока что у нас этого нет
-            max_bits  = allocated_rbs * bits_per_rb
+            max_bits = self._last_ue_capacity_bits.get(ueid, allocated_rbs * bits_per_rb)
             max_bytes = max_bits // GLOBALS.BITS_PER_BYTE
 
             if max_bytes <= 0:
@@ -1054,6 +1052,7 @@ class SchedulerInterface:
         self._last_allocation = {}
         self._last_users = []
         self.last_ue_transmitted_bits = {}
+        self._last_ue_capacity_bits = {}
 
         return {
             'allocation': {},
@@ -1610,14 +1609,19 @@ class PDCCHManager:
             bool: True если освобождение успешно, False если UE не найден
                   В v1 всегда возвращает False (не реализовано)
         """
-        # TODO: Реализовать PDCCH Release
-        # См. детальное описание планируемой логики в docstring выше
+        if ue_id not in self.cce_allocations:
+            if self.verbose:
+                print(f"[PDCCH] WARNING: release_cce() called for UE {ue_id} with no allocation.")
+            return False
+
+        cce_count = self.cce_allocations.pop(ue_id)
+        self.num_assigned_cce = max(0, self.num_assigned_cce - cce_count)
 
         if self.verbose:
-            print(f"[PDCCH] WARNING: release_cce() called for UE {ue_id} but not implemented in v1. "
-                  f"CCE will be freed automatically in next TTI via reset_tti().")
+            print(f"[PDCCH] RELEASED: UE {ue_id} -> {cce_count} CCE. "
+                  f"Total used: {self.num_assigned_cce}/{self.max_dl_cce}")
 
-        return False  # Заглушка
+        return True
 
 #=============================GETTER-МЕТОДЫ====================================
 
@@ -2011,32 +2015,6 @@ class RoundRobinScheduler(SchedulerInterface):
     def rr_rbg_offset(self, value: int) -> None:
         self.state.rr_rbg_offset = value
 
-    def _advance_ue_rotation(self, last_served_ue_id: Optional[int] = None) -> None:
-        """Сдвинуть очередь RR за последнего обслуженного UE или на одну позицию при нехватке PDCCH."""
-        priority_users = self._last_prioritized_users
-        population_size = len(priority_users)
-        if population_size == 0:
-            return
-
-        current_offset = self.state.rr_ue_offset % population_size
-        if last_served_ue_id is None:
-            step = 1
-        else:
-            last_served_idx = next(
-                (idx for idx, user in enumerate(priority_users)
-                 if user['UE_ID'] == last_served_ue_id),
-                None,
-            )
-            step = last_served_idx + 1 if last_served_idx is not None else 1
-
-        self.state.rr_ue_offset = (current_offset + step) % population_size
-
-    def _on_pdcch_allocation_failure(self, requested_ues: List[Dict]) -> None:
-        """Не допустить повторения того же порядка UE, если все запросы PDCCH отклонены."""
-        if requested_ues:
-            self._advance_ue_rotation()
-            self.state.rr_rbg_offset = 0
-
     def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
         """
         Round Robin принцип распределения ресурсов
@@ -2086,7 +2064,6 @@ class RoundRobinScheduler(SchedulerInterface):
 
         remaining_buffer = {ue['UE_ID']: ue['bs_buffer_size'] for ue in ues_with_pdcch}
         ue_index = self.state.rr_rbg_offset
-        last_served_ue_id = None
 
         for rbg_idx in range(total_rbg):
             ue    = ues_with_pdcch[ue_index % num_ues]
@@ -2096,7 +2073,6 @@ class RoundRobinScheduler(SchedulerInterface):
                 if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
                     rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
                     allocation[ue_id].extend(rb_indices)
-                    last_served_ue_id = ue_id
 
                     cqi                 = self._get_wb_cqi(ue_id)
                     bits_per_rb         = self.amc.GET_BITS_PER_RB(cqi)
@@ -2106,23 +2082,12 @@ class RoundRobinScheduler(SchedulerInterface):
 
             ue_index += 1
 
-        # Если активных UE больше, чем UE, получивших PDCCH,
-        # часть пользователей не попала в список из-за max_dl_ue_tti или ограничения CCE.
-        # Сдвигаем очередь на одну позицию, чтобы пропущенные пользователи дошли до начала.
-        priority_population_size = len(self._last_prioritized_users)
-        if priority_population_size > num_ues:
-            self._advance_ue_rotation()
+        if len(eligible_ues) > 0 and len(ues_with_pdcch) < len(eligible_ues):
+            # При нехватке PDCCH сдвигаем очередь на 1 без двойной ротации RBG
+            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % len(eligible_ues)
             self.state.rr_rbg_offset = 0
-        elif last_served_ue_id is not None:
-            # Если все активные UE получили PDCCH, продолжаем после пользователя,
-            # который фактически получил последний RBG, а не после индекса в исходном списке.
-            self._advance_ue_rotation(last_served_ue_id)
-            self.state.rr_rbg_offset = ue_index % num_ues
         else:
-            # Если RBG не выделен (например, буфер уже пуст), не закрепляем
-            # на следующий TTI тот же порядок пользователей.
-            self._advance_ue_rotation()
-            self.state.rr_rbg_offset = 0
+            self.state.rr_rbg_offset = ue_index % num_ues
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -2165,12 +2130,8 @@ class ProportionalFairScheduler(SchedulerInterface):
             instant_rate = rb_per_slot * bits_per_rb
             avg_throughput = user['ue'].average_throughput
 
-            if avg_throughput <= 0:
-                avg_throughput = 1e-6
-                pf_metric = instant_rate / 1.0
-            else:
-                avg_throughput_per_tti = avg_throughput / 1000
-                pf_metric = instant_rate / avg_throughput_per_tti
+            denom = max(avg_throughput / 1000.0, 1e-6)
+            pf_metric = instant_rate / denom
 
             user['priority']        = pf_metric
             user['instant_rate']    = instant_rate  # Для debug
@@ -2614,12 +2575,8 @@ class FDxProportionalFairScheduler(SchedulerInterface):
 
             avg_throughput = user['ue'].average_throughput
 
-            if avg_throughput <= 0:
-                avg_throughput = 1e-6
-                pf_metric = instant_rate / 1.0
-            else:
-                avg_throughput_per_tti = avg_throughput / 1000
-                pf_metric = instant_rate / avg_throughput_per_tti
+            denom = max(avg_throughput / 1000.0, 1e-6)
+            pf_metric = instant_rate / denom
 
             user['priority']     = pf_metric
             user['instant_rate'] = instant_rate
@@ -2684,7 +2641,7 @@ class FDxProportionalFairScheduler(SchedulerInterface):
                 r_j_k       = rbg_width * bits_per_rb
 
                 avg_tput = user['ue'].average_throughput
-                denom    = 1.0 if avg_tput <= 0 else (avg_tput / 1000.0)
+                denom    = max(avg_tput / 1000.0, 1e-6)
                 metric   = r_j_k / denom
 
                 if metric > best_metric:
@@ -2703,6 +2660,13 @@ class FDxProportionalFairScheduler(SchedulerInterface):
 
             allocation[best_ueid].extend(best_rb_indices)
             remaining_buffer[best_ueid] = max(0, remaining_buffer[best_ueid] - best_rbg_bits)
+            self._last_ue_capacity_bits[best_ueid] = (
+                self._last_ue_capacity_bits.get(best_ueid, 0) + best_rbg_bits
+            )
+
+        for user in ues_with_pdcch:
+            if not allocation.get(user['UE_ID']):
+                self.pdcch_manager.release_cce(user['UE_ID'])
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
