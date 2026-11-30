@@ -2399,10 +2399,6 @@ class FDxFairGreedyScheduler(SchedulerInterface):
 
         start_idx   = self.state.rr_ue_offset % num_ues
         rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
-        rotated_ues = sorted(
-            rotated_ues,
-            key=lambda u: self.state.ue_last_served.get(u['UE_ID'], -1),
-        )
 
         for idx, user in enumerate(rotated_ues):
             user['priority'] = ues_to_plan - idx
