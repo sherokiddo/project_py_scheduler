@@ -435,8 +435,9 @@ class SchedulerInterface:
         # ЭТАП 5: PDCCH allocation
         ues_with_pdcch = self._allocate_pdcch(priority_list_filtered)
         self._last_pdcch_blocked_count = len(priority_list_filtered) - len(ues_with_pdcch)
+        self._handle_pdcch_result(len(priority_list_filtered), len(ues_with_pdcch))
         if not ues_with_pdcch:
-            return self._empty_result()
+            return self._empty_result(preserve_pdcch_blocked_count=True)
 
         # ЭТАП 6: PDSCH allocation
         self._last_ue_capacity_bits = {}
@@ -461,6 +462,10 @@ class SchedulerInterface:
 
         # ЭТАП 8: Result formation
         return self._build_result(allocation, users, eligible_ues, tti)
+
+    def _handle_pdcch_result(self, requested_count: int, granted_count: int) -> None:
+        """Хук для обновления состояния алгоритма после выделения PDCCH."""
+        return
 
     def get_stats(self) -> Dict:
         """
@@ -1024,7 +1029,7 @@ class SchedulerInterface:
     #TODO: метод будет преобразован или полностью убран,
     # когда в планировщиках останется только формирование bitmap
 
-    def _empty_result(self) -> Dict:
+    def _empty_result(self, preserve_pdcch_blocked_count: bool = False) -> Dict:
         """
         Вдруг пустой результат?
 
@@ -1046,7 +1051,8 @@ class SchedulerInterface:
         self._last_prioritized_users = []
         self._last_priority_list_size = 0
         self._last_avg_priority_value = 0.0
-        self._last_pdcch_blocked_count = 0
+        if not preserve_pdcch_blocked_count:
+            self._last_pdcch_blocked_count = 0
         self._update_stats(self._last_tti, 0, 0, 0)
         self._save_timing_stats(0.0, 0.0, 0.0)
         self._last_allocation = {}
@@ -1566,48 +1572,10 @@ class PDCCHManager:
 
     def release_cce(self, ue_id: int) -> bool:
         """
-        Освобождение CCE, выделенных для пользователя (ЗАГЛУШКА для дальнейшей разработки).
+        Освободить CCE, ранее выделенные указанному UE.
 
-        СЦЕНАРИЙ ПРИМЕНЕНИЯ:
-        1. Планировщик успешно выделил PDCCH для пользователя (allocate_cce())
-        2. Планировщик пытается выделить PDSCH ресурсы (RBG)
-        3. PDSCH ресурсы исчерпаны (lte_grid.ALLOCATE_RBG() вернул False)
-        4. Необходимо освободить выделенный PDCCH → вызов release_cce()
-        5. CCE возвращаются в пул доступных для других пользователей
-
-        ПЛАНИРУЕМАЯ ЛОГИКА (v2):
-
-        Шаг 1: Проверка существования выделения
-        Шаг 2: Получение количества выделенных CCE
-        Шаг 3: Уменьшение счетчика
-        Шаг 4: Удаление записи из словаря
-        Шаг 5: Verbose логирование
-        Шаг 6: Возврат успеха
-        ПРИМЕР ИНТЕГРАЦИИ В ПЛАНИРОВЩИК (v2):
-
-        EDGE CASES (граничные случаи):
-        1. Попытка освободить несуществующее выделение:
-           release_cce(ue_id=999) где UE 999 не имеет PDCCH
-           → return False, warning в verbose mode
-        2. Освобождение после reset_tti():
-           Если reset_tti() уже вызван, cce_allocations пуст
-           → return False (ничего не освободить)
-        3. Множественные освобождения:
-           release_cce(1), затем release_cce(1) снова
-           → Первый успешен, второй возвращает False
-
-        Почему отложил до будущего:
-        Сложно интегрировать, требуется вновь переписать логику планировщика
-        Это пока не стоит того, PDSCH обычно имеет больше ресурсов чем PDCCH
-        Поэтому, сначала реализуем базовую блокировку PDCCH
-        А потом уже нужны дополнительные тесты для edge cases
-
-        Args:
-            ue_id: Идентификатор пользователя
-
-        Returns:
-            bool: True если освобождение успешно, False если UE не найден
-                  В v1 всегда возвращает False (не реализовано)
+        Возвращает False, если у UE нет зарегистрированного выделения.
+        При успешном освобождении удаляет запись и уменьшает общий счётчик.
         """
         if ue_id not in self.cce_allocations:
             if self.verbose:
@@ -1996,6 +1964,8 @@ class RoundRobinScheduler(SchedulerInterface):
     def __init__(self, lte_grid, bs, **kwargs):
         super().__init__(lte_grid, bs, **kwargs)
         self.prefilter_strategy = PassThroughPrefilter("Round Robin distributes evenly")
+        self._rr_queue_size = 0
+        self._rr_pdcch_partial = False
 
     @property
     def rr_ue_offset(self) -> int:
@@ -2020,6 +1990,7 @@ class RoundRobinScheduler(SchedulerInterface):
         Round Robin принцип распределения ресурсов
         """
         num_ues = len(windowed_ues)
+        self._rr_queue_size = num_ues
         if num_ues == 0:
             return windowed_ues
 
@@ -2039,6 +2010,15 @@ class RoundRobinScheduler(SchedulerInterface):
             print(f"[SCHEDULER.RoundRobin TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.state.rr_ue_offset})")
 
         return rotated_ues
+
+    def _handle_pdcch_result(self, requested_count: int, granted_count: int) -> None:
+        """Продвинуть RR-очередь, если часть запросов PDCCH отклонена."""
+        self._rr_pdcch_partial = granted_count < requested_count
+        if self._rr_pdcch_partial and self._rr_queue_size > 0:
+            self.state.rr_ue_offset = (
+                self.state.rr_ue_offset + 1
+            ) % self._rr_queue_size
+            self.state.rr_rbg_offset = 0
 
     def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
                         eligible_ues: List[Dict]) -> Dict[int, List[int]]:
@@ -2082,11 +2062,7 @@ class RoundRobinScheduler(SchedulerInterface):
 
             ue_index += 1
 
-        if len(eligible_ues) > 0 and len(ues_with_pdcch) < len(eligible_ues):
-            # При нехватке PDCCH сдвигаем очередь на 1 без двойной ротации RBG
-            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % len(eligible_ues)
-            self.state.rr_rbg_offset = 0
-        else:
+        if not self._rr_pdcch_partial:
             self.state.rr_rbg_offset = ue_index % num_ues
 
         if self.verbose:
