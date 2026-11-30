@@ -442,6 +442,9 @@ class SchedulerInterface:
         # ЭТАП 6: PDSCH allocation
         self._last_ue_capacity_bits = {}
         allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
+        for user in ues_with_pdcch:
+            if not allocation.get(user['UE_ID']):
+                self.pdcch_manager.release_cce(user['UE_ID'])
 
         # ЭТАП 7: Buffer processing
         self._process_buffers(tti, users, allocation)
@@ -2294,6 +2297,9 @@ class FDxBestCQIScheduler(SchedulerInterface):
 
             rbg_capacity = rbg_width * bits_per_rb
             remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+            self._last_ue_capacity_bits[ue_id] = (
+                self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
+            )
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -2473,6 +2479,9 @@ class FDxFairGreedyScheduler(SchedulerInterface):
                 rbg_capacity    = rbg_width * bits_per_rb
 
                 remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+                self._last_ue_capacity_bits[ue_id] = (
+                    self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
+                )
 
                 served_in_round.add(ue_id)
                 ue_index += 1
@@ -2647,10 +2656,6 @@ class FDxProportionalFairScheduler(SchedulerInterface):
             self._last_ue_capacity_bits[best_ueid] = (
                 self._last_ue_capacity_bits.get(best_ueid, 0) + best_rbg_bits
             )
-
-        for user in ues_with_pdcch:
-            if not allocation.get(user['UE_ID']):
-                self.pdcch_manager.release_cce(user['UE_ID'])
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -2896,6 +2901,9 @@ class BasicQosAwareScheduler(SchedulerInterface):
             bits_per_rb = self.amc.GET_BITS_PER_RB(best_user_cqi)
             allocated_rbs_size = rbg_width * bits_per_rb
             remaining_buffer[best_ue_id] = max(0, remaining_buffer[best_ue_id] - allocated_rbs_size)
+            self._last_ue_capacity_bits[best_ue_id] = (
+                self._last_ue_capacity_bits.get(best_ue_id, 0) + allocated_rbs_size
+            )
 
             if remaining_buffer[best_ue_id] <= 0:
                 if best_flow_user in selected_group:
