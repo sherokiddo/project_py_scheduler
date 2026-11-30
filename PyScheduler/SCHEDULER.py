@@ -115,7 +115,7 @@
 import GLOBALS
 import time
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from BS_MODULE import BaseStation
 from TRAFFIC_MODEL import QCI
 from typing import Any, Dict, List, Optional, Protocol
@@ -1804,11 +1804,12 @@ class AdaptiveModulationAndCoding:
             allocated_rbs = len(allocation.get(ue_id, []))
             ue_rb_allocated[ue_id] = allocated_rbs
             
-            if allocated_rbs > 0 and 1 <= cqi <= 15:
-                bits_per_rb     = self.GET_BITS_PER_RB(cqi)
-                capacity_bits   = bits_per_rb * allocated_rbs
-                
-                total_capacity_bits += capacity_bits
+            if allocated_rbs > 0:
+                cap_map = getattr(self.scheduler, '_last_ue_capacity_bits', {})
+                if ue_id in cap_map:
+                    total_capacity_bits += cap_map[ue_id]
+                elif 1 <= cqi <= 15:
+                    total_capacity_bits += self.GET_BITS_PER_RB(cqi) * allocated_rbs
 
             transmitted_bits        = int(ue.last_transmitted_bits)
             total_transmitted_bits += transmitted_bits
@@ -2010,6 +2011,10 @@ class RoundRobinScheduler(SchedulerInterface):
 
         start_idx   = self.state.rr_ue_offset % num_ues
         rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
+        rotated_ues = sorted(
+            rotated_ues,
+            key=lambda u: self.state.ue_last_served.get(u['UE_ID'], -1),
+        )
 
         for idx, user in enumerate(rotated_ues):
             user['priority'] = ues_to_plan - idx
@@ -2061,6 +2066,12 @@ class RoundRobinScheduler(SchedulerInterface):
                     remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - transmitted_bytes)
 
             ue_index += 1
+
+        for ue in ues_with_pdcch:
+            uid = ue['UE_ID']
+            if allocation[uid]:
+                self.state.rr_seq += 1
+                self.state.ue_last_served[uid] = self.state.rr_seq
 
         queue_size = len(self._last_prioritized_users) or len(eligible_ues)
         if queue_size > 0 and num_ues < queue_size:
@@ -2388,6 +2399,10 @@ class FDxFairGreedyScheduler(SchedulerInterface):
 
         start_idx   = self.state.rr_ue_offset % num_ues
         rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
+        rotated_ues = sorted(
+            rotated_ues,
+            key=lambda u: self.state.ue_last_served.get(u['UE_ID'], -1),
+        )
 
         for idx, user in enumerate(rotated_ues):
             user['priority'] = ues_to_plan - idx
@@ -3202,6 +3217,8 @@ class SchedulerState:
 
     rr_ue_offset: int = 0
     rr_rbg_offset: int = 0
+    ue_last_served: Dict[int, int] = field(default_factory=dict)
+    rr_seq: int = 0
 
 
 class CqiView(Protocol):
