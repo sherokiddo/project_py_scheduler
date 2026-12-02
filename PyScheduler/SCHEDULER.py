@@ -2079,6 +2079,10 @@ class RoundRobinScheduler(SchedulerInterface):
             # сдвигаем очередь на 1 без двойной ротации RBG
             self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % queue_size
             self.state.rr_rbg_offset = 0
+        elif any(not rbs for rbs in allocation.values()):
+            # Часть UE в ues_with_pdcch не получила RB (total_rbg < num_ues):
+            # очередь пересортируется по ue_last_served, сбрасываем RBG-смещение
+            self.state.rr_rbg_offset = 0
         else:
             self.state.rr_rbg_offset = ue_index % num_ues
 
@@ -3339,7 +3343,7 @@ class DefaultPrefilter:
         selected_ues = []
         pdsch_threshold = total_rb * 0.95
 
-        for idx, user in enumerate(priority_list):
+        for user in priority_list:
             ue_id = user['UE_ID']
             wb_cqi = cqi.get_wb(ue_id)
             bits_per_rb = amc.bits_per_rb(wb_cqi)
@@ -3348,7 +3352,7 @@ class DefaultPrefilter:
             buffer_bits = user['bs_buffer_size'] * 8
             rb_needed = min(buffer_bits // bits_per_rb, total_rb)
 
-            if idx == 0:
+            if not selected_ues:
                 selected_ues.append(user)
                 estimated_rb += rb_needed
                 continue
