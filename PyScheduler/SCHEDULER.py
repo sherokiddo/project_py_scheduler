@@ -7,8 +7,8 @@
 # пользовательскими устройствами (UE) в сети LTE. Реализует алгоритмы
 # планирования Round Robin, Best CQI и Proportional Fair с поддержкой PDCCH.
 #
-# Версия: 2.0.0
-# Дата последнего изменения: 2025-10-26
+# Версия: 2.1.2
+# Дата последнего изменения: 2026-12-05
 # Версия Python Kernel: 3.12.9
 # Автор: Брагин Кирилл, Норицин Иван
 #
@@ -109,6 +109,11 @@
 #   PassThroughPrefilter); каждый алгоритм задаёт стратегию явно в __init__.
 # - M2a/M2b: смещения ротации RR и FD_FGS вынесены в SchedulerState
 #   (владелец — SchedulerInterface; свойства rr_*_offset сохранены).
+#
+# Изменения 2.1.2:
+# - CQI валидируется единообразно; невалидный отчёт не оставляет устаревший CQI.
+# - DefaultPrefilter не отсекает UE, пока оценка оставляет незанятый RB.
+# - Для пустой истории QoS сохранён прежний ненулевой знаменатель метрик.
 #------------------------------------------------------------------------------
 """
 
@@ -552,7 +557,8 @@ class SchedulerInterface:
     def _refresh_cqi(self, tti: int, users: List[Dict]) -> None:
         """
         Обновление CQI map.
-        Обновляет wideband CQI всегда, subband CQI только если enable_fd=True.
+        Обновляет wideband CQI и SB CQI из ``user['sbb_cqi']``; пустой отчёт
+        очищает прежнюю SB-карту.
         Для новых UE создаёт CQIMap entry, для существующих - mutation.
         Вызывается в начале schedule() для синхронизации CQI data.
 
@@ -586,15 +592,14 @@ class SchedulerInterface:
                     self.cqi_map[ueid].wb_cqi = cqi
                     self.cqi_map[ueid].last_wb_update = tti
 
-                # Subband CQI update (только если FD enabled)
-                # TODO: Заменить на реальную проверку FD flag когда будет реализовано
-                # Сейчас проверяем наличие ue.cqi_subband как индикатор FD
                 sb_cqi_list = user.get('sbb_cqi')
                 if isinstance(sb_cqi_list, list) and sb_cqi_list:
                     self.cqi_map[ueid].sb_cqi = [
                         val if _is_valid_cqi(val) else 0 for val in sb_cqi_list
                     ]
                     self.cqi_map[ueid].last_sb_update = tti
+                else:
+                    self.cqi_map[ueid].sb_cqi = []
             elif ueid in self.cqi_map:
                 self.cqi_map[ueid].wb_cqi = 0
                 self.cqi_map[ueid].last_wb_update = tti
@@ -2884,7 +2889,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
                 if GLOBALS.is_gbr(qci):
                     gbr_value = GLOBALS.QCI_PROFILES[qci].get("gbr")
                     avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                    denom = max(avg_tput, 1e-6)
+                    denom = 1.0 if avg_tput <= 0 else avg_tput
                     gbr_weight = gbr_value / denom
                 else:
                     gbr_weight = 1
@@ -2916,7 +2921,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
                     bits_per_rb = self.amc.GET_BITS_PER_RB(cqi)
                     r_j_k = rbg_width * bits_per_rb
                     avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                    denom = max(avg_tput / 1000.0, 1e-6)
+                    denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                     cqa_metric = r_j_k / denom
 
                 hol_delay = HOLdelays.get((ue_id, qci))
@@ -3104,7 +3109,7 @@ class QosAwareScheduler(SchedulerInterface):
                 bits_per_rb = self.amc.GET_BITS_PER_RB(cqi)
                 r_j_k = rbg_width * bits_per_rb
                 avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                denom = max(avg_tput / 1000.0, 1e-6)
+                denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                 pf_metric = r_j_k / (denom ** 0.6)
 
                 if GLOBALS.is_gbr(qci):
@@ -3349,7 +3354,7 @@ class ResourcePrefilter(Protocol):
 
 
 class DefaultPrefilter:
-    """Базовая оценка загрузки PDSCH с порогом 95% (BestCQI, ProportionalFair)."""
+    """Базовая оценка PDSCH; прекращает отбор, когда оценка покрывает всю полосу."""
 
     __slots__ = ()
 
@@ -3365,10 +3370,8 @@ class DefaultPrefilter:
         total_rb = grid.rb_per_slot
         estimated_rb = 0.0
         selected_ues = []
-        pdsch_threshold = total_rb * 0.95
-
         for user in priority_list:
-            if selected_ues and estimated_rb >= pdsch_threshold:
+            if selected_ues and estimated_rb >= total_rb:
                 if verbose:
                     remaining = len(priority_list) - len(selected_ues)
                     pct = (estimated_rb / total_rb * 100) if total_rb > 0 else 0.0
