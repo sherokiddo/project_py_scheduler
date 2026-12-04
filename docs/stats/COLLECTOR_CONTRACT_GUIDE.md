@@ -369,25 +369,25 @@ class BufferStatsCollector(BaseStatsCollector):
     def collect_aggregated(self, tti: int, level: MetricLevel) -> dict:
         if level == MetricLevel.NONE:
             return {}
-        summary = self.buffer_mgr.get_summary()
+        st = self.buffer_mgr.get_stats()
         res = {
-            "buf_occupancy_total_bytes": summary.get("total_bytes", 0),
-            "buf_dropped_packets_tti": summary.get("dropped_packets", 0),
+            "buf_occupancy_total_bytes": st.get("total_buffer_size", 0),
+            "buf_packets_added": st.get("total_packets_added", 0),
+            "buf_dropped_packets": st.get("total_packets_dropped", 0) + st.get("global_packets_dropped", 0),
+            "buf_expired_packets": st.get("total_packets_expired", 0),
         }
-        if level >= MetricLevel.ADVANCED:
-            res["buf_avg_packet_delay_ms"] = round(summary.get("avg_delay_ms", 0.0), 2)
-            res["buf_max_hol_delay_ms"] = round(summary.get("max_hol_delay_ms", 0.0), 2)
         return res
 
     def collect_detailed(self, tti: int, level: MetricLevel):
         if level < MetricLevel.FULL:
             return None
+        st = self.buffer_mgr.get_stats()
+        sz_per_ue = st.get("buffer_size_per_ue", {})
         return {
             ue_id: {
-                "buf_ue_queue_bytes": ue_buf.get_size_bytes(),
-                "buf_ue_hol_delay_ms": ue_buf.get_hol_delay_ms(),
+                "buffer_size_bytes": sz,
             }
-            for ue_id, ue_buf in self.buffer_mgr.get_all_ue_buffers().items()
+            for ue_id, sz in sz_per_ue.items()
         }
 ```
 
@@ -438,19 +438,5 @@ def test_channel_collector_contract(tmp_path):
 
 Запуск проверки:
 ```bash
-pytest tests/test_my_collector.py
+pytest PyScheduler/tests/test_my_collector.py
 ```
-
----
-
-## 8. Чек-лист готовности интеграции (DoD)
-
-- [ ] Создан класс, реализующий `IStatsCollector` (или унаследованный от `BaseStatsCollector`).
-- [ ] Метод `get_collector_name()` возвращает короткое уникальное имя (например, `"channel"`).
-- [ ] Все ключи метрик содержат уникальный префикс модуля (например, `ch_...`, `mob_...`).
-- [ ] Метод `collect_aggregated(tti, level)` возвращает плоский словарь и не выбрасывает необработанных исключений при нулевых значениях или делении на ноль.
-- [ ] При `level == MetricLevel.NONE` метод возвращает `{}`.
-- [ ] (Если применимо) Реализован метод `collect_detailed(tti, level)` с ключами по `ue_id`.
-- [ ] Написан изолированный юнит-тест с `pytest`, проверяющий корректность контракта.
-- [ ] Зарегистрирован в месте сборки симуляции через `stats_manager.register_collector(collector)`.
-- [ ] Запуск `TEST_MODULES.py` на 5000 TTI проходит без предупреждений и падений.

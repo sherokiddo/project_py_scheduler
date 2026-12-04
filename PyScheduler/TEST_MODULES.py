@@ -196,6 +196,8 @@ def sim_with_manager():
         enable_window=False,
         window_size=4,
         max_dl_cce_allowance=None,
+        verbose_pdcch=True,
+        verbose=True,
     )
     stats_config1 = StatsManagerConfig(
         enabled=True,
@@ -209,7 +211,7 @@ def sim_with_manager():
     stats_mgr1 = StatsManager(
         scheduler=scheduler1,
         config=stats_config1,
-        buffer_provider=None if bs1.use_simple_buffer else bs1.buffer_manager,
+        buffer_provider=bs1.buffer_manager,
     )
 
     # Передача готовых объектов в SimulationManager
@@ -311,6 +313,8 @@ def sim_with_manager_qos():
         algorithm="QosAware",
         lte_grid=grid,
         bs=bs,
+        verbose_pdcch=True,
+        verbose=True,
     )
     stats_config = StatsManagerConfig(
         enabled=True,
@@ -325,7 +329,7 @@ def sim_with_manager_qos():
     stats_mgr = StatsManager(
         scheduler=scheduler,
         config=stats_config,
-        buffer_provider=None if bs.use_simple_buffer else bs.buffer_manager,
+        buffer_provider=bs.buffer_manager,
     )
 
     # Передача готовых объектов в SimulationManager

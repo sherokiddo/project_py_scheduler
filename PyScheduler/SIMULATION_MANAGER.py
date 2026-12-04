@@ -10,9 +10,8 @@
 ===============================================================================
 """
 
-import inspect
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import GLOBALS
@@ -21,6 +20,7 @@ from tqdm import tqdm
 
 from BS_MODULE import BaseStation
 from RES_GRID import RES_GRID_LTE
+from TRAFFIC_MODEL import PacketManager, QCI, SimpleGenerator
 
 # Импорт планировщика и его интерфейса
 try:
@@ -75,11 +75,11 @@ from STATS_MANAGER import (
 class SimulationConfig:
     """Конфигурация параметров прогона симуляции."""
 
-    sim_duration: Optional[int] = 20  # Длительность в миллисекундах (TTI)
-    update_interval: int = 1          # Интервал обновления физики/канала/буферов (мс)
-    mobility_update_interval: int = 1
+    sim_duration: Optional[int] = None  # Длительность в миллисекундах (TTI)
+    update_interval: int = 1            # Интервал обновления физики/канала/буферов (мс)
+    mobility_update_interval: int = 500
     channel_update_interval: int = 1
-    bandwidth: int = 10               # Ширина полосы (МГц)
+    bandwidth: int = 10                 # Ширина полосы (МГц)
     verbose: bool = False
     enable_traffic_gen: bool = True
     use_legacy_traffic: bool = True
@@ -159,12 +159,18 @@ class SimulationManager:
         self.ue_collection = ue_collection
 
     def set_base_station(self, base_station: BaseStation) -> None:
-        """Установить готовую базовую станцию (eNodeB)."""
+        """Установить готовую базовую станцию (eNodeB) и синхронизировать генератор трафика."""
         if not isinstance(base_station, BaseStation):
             raise TypeError(f"Ожидается BaseStation, получено: {type(base_station).__name__}")
         self.base_station = base_station
-        if hasattr(base_station, "use_simple_buffer"):
-            self.sim_config.use_legacy_traffic = base_station.use_simple_buffer
+        if getattr(base_station, "use_simple_buffer", True):
+            self.sim_config.use_legacy_traffic = True
+            if not isinstance(self.traffic_gen, SimpleGenerator):
+                self.traffic_gen = SimpleGenerator()
+        else:
+            self.sim_config.use_legacy_traffic = False
+            if not isinstance(self.traffic_gen, PacketManager):
+                self.traffic_gen = PacketManager()
 
     def set_mobility_interval(self, mobility_update_interval: int) -> None:
         """Установить интервал обновления модели мобильности (в TTI)."""
@@ -195,86 +201,60 @@ class SimulationManager:
             )
         self.lte_grid = grid
 
-    def set_scheduler(
-        self,
-        scheduler: Optional[Union[SchedulerInterface, Any, str]] = None,
-        *,
-        algorithm: Optional[str] = None,
-        **kwargs,
-    ) -> None:
+    def set_scheduler(self, scheduler: Any) -> None:
         """
-        Установить планировщик ресурсов.
-
-        Принимает готовый объект SchedulerInterface.
-        Для обратной совместимости поддерживается передача названия алгоритма строкой
-        и параметров планировщика через kwargs.
+        Установить готовый планировщик ресурсов (SchedulerInterface).
 
         Args:
-            scheduler: Готовый экземпляр планировщика или (legacy) название алгоритма.
-            algorithm: (Legacy) Название алгоритма.
-            **kwargs: Параметры планировщика для обратной совместимости.
+            scheduler: Готовый экземпляр планировщика с методом schedule().
+
+        Raises:
+            TypeError: Если передан не готовый объект планировщика (например, строка).
         """
-        target = scheduler if scheduler is not None else algorithm
-
-        if target is None:
-            raise ValueError("Не передан планировщик или название алгоритма.")
-
-        if hasattr(target, "schedule") and callable(target.schedule):
-            self.scheduler = target
-            if self.lte_grid is None and hasattr(target, "lte_grid"):
-                self.lte_grid = target.lte_grid
-            if hasattr(target, "algorithm"):
-                self.sched_config.algorithm = str(target.algorithm)
-            elif hasattr(target, "__class__"):
-                self.sched_config.algorithm = target.__class__.__name__
-        elif isinstance(target, str):
-            self.sched_config.algorithm = target
-            for key, value in kwargs.items():
-                if hasattr(self.sched_config, key):
-                    setattr(self.sched_config, key, value)
-        else:
+        if not (hasattr(scheduler, "schedule") and callable(scheduler.schedule)):
             raise TypeError(
-                f"Планировщик должен реализовывать метод schedule(). "
-                f"Получено: {type(target).__name__}"
+                f"Ожидается готовый объект планировщика с методом schedule(), "
+                f"получено: {type(scheduler).__name__}. "
+                f"Создайте планировщик заранее через SchedulerInterface.create(...)."
             )
+
+        self.scheduler = scheduler
+        if self.lte_grid is None and hasattr(scheduler, "lte_grid"):
+            self.lte_grid = scheduler.lte_grid
+        if hasattr(scheduler, "algorithm"):
+            self.sched_config.algorithm = str(scheduler.algorithm)
+        elif hasattr(scheduler, "__class__"):
+            self.sched_config.algorithm = scheduler.__class__.__name__
 
     def set_stats_manager(
         self,
         stats_manager: Optional[StatsManager] = None,
         *,
         stats_mgr: Optional[StatsManager] = None,
-        **kwargs,
     ) -> None:
         """
-        Установить готовый менеджер статистики.
-
-        Принимает готовый объект StatsManager.
-        Для обратной совместимости поддерживается настройка через kwargs
-        параметров StatsManagerConfig.
+        Установить готовый менеджер статистики (StatsManager).
 
         Args:
-            stats_manager (Optional[StatsManager]): Готовый объект StatsManager.
+            stats_manager (Optional[StatsManager]): Готовый объект StatsManager (или None для отключения).
             stats_mgr (Optional[StatsManager]): Алиас для stats_manager.
-            **kwargs: Параметры StatsManagerConfig (legacy).
+
+        Raises:
+            TypeError: Если передан объект неверного типа.
         """
         target = stats_manager if stats_manager is not None else stats_mgr
 
-        if isinstance(target, StatsManager):
-            self.stats_manager = target
-        elif target is None and kwargs:
-            unknown = set(kwargs) - self.stats_config.__dataclass_fields__.keys()
-            if unknown:
-                raise ValueError(f"Неизвестные параметры статистики: {sorted(unknown)}")
-            candidate = replace(self.stats_config, **kwargs)
-            candidate.to_statistics_config()
-            self.stats_config = candidate
-        elif target is None:
+        if target is None:
             self.stats_manager = None
-        else:
+            return
+
+        if not isinstance(target, StatsManager):
             raise TypeError(
                 f"Менеджер статистики должен быть типа StatsManager. "
                 f"Получено: {type(target).__name__}"
             )
+
+        self.stats_manager = target
 
     def register_collector(
         self,
@@ -298,45 +278,55 @@ class SimulationManager:
 
     def setup_traffic_profiles(self, traffic_profiles: List[Dict[str, Any]]) -> None:
         """
-        Инициализирует и настраивает профили трафика (bearers) для списка пользователей.
+        Инициализирует и настраивает профили трафика (bearers) для списка пользователей
+        в режиме Layered Buffer (PacketManager).
 
         Args:
             traffic_profiles (List[Dict[str, Any]]): Список конфигураций для пользователей.
         """
+        if self.base_station is not None and getattr(self.base_station, "use_simple_buffer", False):
+            raise ValueError(
+                "This function is intended only for configuring traffic in Layered Buffer mode. "
+                "To configure the traffic for the Simple Buffer mode, use setup_ue_traffic()."
+            )
+
         self.sim_config.use_legacy_traffic = False
+        if not isinstance(self.traffic_gen, PacketManager):
+            self.traffic_gen = PacketManager()
+
+        for profile in traffic_profiles:
+            ue_id = profile.get("ue_id")
+            if ue_id is None:
+                raise ValueError("The ue_id value is missing for the traffic profile.")
+
+            bearers = profile.get("bearers", [])
+            if bearers is None:
+                raise ValueError(f"The bearers list is missing for the UE {ue_id} traffic profile.")
+
+            for bearer in bearers:
+                model_type = bearer.get("model_type")
+                qci = bearer.get("qci")
+                model_params = {k: v for k, v in bearer.items() if k not in ("model_type", "qci")}
+                self.traffic_gen.set_model(ue_id=ue_id, model_type=model_type, qci=qci, **model_params)
+
+    def setup_ue_traffic(
+        self,
+        ue_id: int,
+        model_type: str,
+        qci: Optional[Union[QCI, int]] = None,
+        **params,
+    ) -> None:
+        """
+        Задать модель генерации трафика для пользователя.
+        Работает как для SimpleGenerator (Simple Buffer), так и для PacketManager (Layered Buffer).
+        """
         if self.traffic_gen is None:
-            try:
-                from TRAFFIC_MODEL import PacketManager
+            if self.sim_config.use_legacy_traffic:
+                self.traffic_gen = SimpleGenerator()
+            else:
                 self.traffic_gen = PacketManager()
-            except ImportError:
-                pass
 
-        if self.traffic_gen is not None and hasattr(self.traffic_gen, "set_model"):
-            for profile in traffic_profiles:
-                ue_id = profile.get("ue_id")
-                if ue_id is None:
-                    continue
-                for bearer in profile.get("bearers", []):
-                    model_type = bearer.get("model_type")
-                    qci = bearer.get("qci")
-                    model_params = {k: v for k, v in bearer.items() if k not in ("model_type", "qci")}
-                    self.traffic_gen.set_model(ue_id=ue_id, model_type=model_type, qci=qci, **model_params)
-
-    def setup_ue_traffic(self, ue_id: int, model_type: str, **params) -> None:
-        """Настройка генерации трафика для конкретного UE."""
-        if self.base_station is not None and hasattr(self.base_station, "SET_TRAFFIC_MODEL"):
-            try:
-                import TRAFFIC_MODEL
-                model_cls = getattr(TRAFFIC_MODEL, f"{model_type}Model", None) or getattr(TRAFFIC_MODEL, model_type, None)
-                if model_cls is not None:
-                    model_inst = model_cls(**params)
-                    ue = self.ue_collection.GET_USER(ue_id) if self.ue_collection else None
-                    if ue:
-                        self.base_station.SET_TRAFFIC_MODEL(ue, model_inst)
-            except Exception as e:
-                warnings_msg = f"[SimulationManager] Ошибка настройки трафика: {e}"
-                if self.sim_config.verbose:
-                    print(warnings_msg)
+        self.traffic_gen.set_model(ue_id=ue_id, model_type=model_type, qci=qci, **params)
 
     # -------------------------------------------------------------------------
     # Оркестрация цикла симуляции
@@ -396,9 +386,12 @@ class SimulationManager:
                 self.stats_manager.register_collector(col, level=lvl)
             self._pending_collectors.clear()
 
+        # Поток для прогресс-бара всегда направляется в оригинальный stderr терминала
+        progress_stream = getattr(sys, "__stderr__", None) or sys.stderr
+
         # Настройка вывода в файл при verbose
         if self._to_file:
-            self._log_file = open("output.txt", "w", encoding="utf-8")
+            self._log_file = open("output.txt", "w", buffering=1, encoding="utf-8")
             self._original_stdout = sys.stdout
             self._original_stderr = sys.stderr
             sys.stdout = self._log_file
@@ -406,8 +399,8 @@ class SimulationManager:
 
         pbar = None
         sbar = None
+        jfi_cached = None
         total_duration = self.sim_config.sim_duration
-        progress_stream = sys.stderr if not self._to_file else self._log_file
 
         STATS_REFRESH_TTI = 100
         JFI_INTERVAL_TTI = 50
@@ -419,6 +412,10 @@ class SimulationManager:
                 unit="TTI",
                 dynamic_ncols=True,
                 colour="cyan",
+                bar_format=(
+                    "{desc}: {percentage:3.0f}%|{bar}| "
+                    "{n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
+                ),
                 file=progress_stream,
                 position=0,
                 leave=True,
@@ -427,6 +424,7 @@ class SimulationManager:
                 total=0,
                 desc="Stats",
                 bar_format="{desc}",
+                dynamic_ncols=True,
                 file=progress_stream,
                 position=1,
                 leave=True,
@@ -436,6 +434,9 @@ class SimulationManager:
             # Основной цикл TTI (чистая оркестрация)
             # -----------------------------------------------------------------
             for tti in range(total_duration):
+                if self.sim_config.verbose:
+                    print(f"\n[SIMULATION] Start TTI {tti}...")
+
                 GLOBALS.CURRENT_TIME = tti
 
                 sched_result = self.run_tti(current_time=tti)
@@ -456,10 +457,7 @@ class SimulationManager:
                         for ue in self.ue_collection.GET_ALL_USERS()
                     }
                     fairness = self.stats_manager.calculate_fairness(ue_avg_tps)
-                    jfi = fairness.get("dl_fairness_jain_index")
-                    jfi_str = f"{jfi:.3f}" if jfi is not None else "N/A"
-                else:
-                    jfi_str = "N/A"
+                    jfi_cached = fairness.get("dl_fairness_jain_index")
 
                 if (tti % STATS_REFRESH_TTI == 0) and self.scheduler:
                     # TECH DEBT (Stage E1): Прямое обращение к scheduler.get_stats() и
@@ -470,12 +468,14 @@ class SimulationManager:
                     amc_mod = getattr(self.scheduler, "amc", None)
                     a = amc_mod.get_stats() if (amc_mod and hasattr(amc_mod, "get_stats")) else {}
                     tput = a.get("dl_throughput_sum_kbps", 0)
+                    jfi_str = f"{jfi_cached:.3f}" if jfi_cached is not None else "N/A"
 
                     sbar.set_description_str(
-                        f"Stats: Active UEs: {s.get('sch_active_ue_count', 0):2d} | "
+                        f"TTI={tti} | Active UEs: {s.get('sch_active_ue_count', 0):2d} | "
                         f"Alloc RBs: {s.get('dl_rb_allocated_count', 0):2d} | "
                         f"Throughput: {tput:8.2f} kbps | JFI: {jfi_str}"
                     )
+                    sbar.refresh()
 
             # -----------------------------------------------------------------
             # Финализация и экспорт телеметрии
@@ -515,71 +515,39 @@ class SimulationManager:
         """
         # 1. Обновление физики и позиций UE
         if current_time % self.sim_config.update_interval == 0:
-            if hasattr(self.ue_collection, "UPDATE_ALL_USERS"):
-                update_fn = self.ue_collection.UPDATE_ALL_USERS
-                try:
-                    sig = inspect.signature(update_fn)
-                    params = sig.parameters
-                    kwargs = {}
-                    if "time_ms" in params:
-                        kwargs["time_ms"] = current_time
-                    elif "current_time" in params:
-                        kwargs["current_time"] = current_time
-
-                    if "update_interval" in params:
-                        kwargs["update_interval"] = self.sim_config.update_interval
-                    if "bs_position" in params and self.base_station:
-                        kwargs["bs_position"] = getattr(self.base_station, "position", (0.0, 0.0))
-                    if "bs_height" in params and self.base_station:
-                        kwargs["bs_height"] = getattr(self.base_station, "height", 25.0)
-                    if "mobility_update_interval" in params:
-                        kwargs["mobility_update_interval"] = self.sim_config.mobility_update_interval
-                    if "channel_update_interval" in params:
-                        kwargs["channel_update_interval"] = self.sim_config.channel_update_interval
-
-                    update_fn(**kwargs)
-                except Exception:
-                    try:
-                        update_fn(
-                            time_ms=current_time,
-                            update_interval=self.sim_config.update_interval,
-                            bs_position=getattr(self.base_station, "position", (0.0, 0.0)),
-                            bs_height=getattr(self.base_station, "height", 25.0),
-                        )
-                    except Exception:
-                        pass
+            if self.sim_config.verbose:
+                print("[SIMULATION] Update UEs states")
+            self.ue_collection.UPDATE_ALL_USERS(
+                current_time=current_time,
+                update_interval=self.sim_config.update_interval,
+                mobility_update_interval=self.sim_config.mobility_update_interval,
+                channel_update_interval=self.sim_config.channel_update_interval,
+            )
 
         # 2. Обновление буферов и генерация трафика
         bs = self.base_station
-        if bs is not None:
-            # Режим Layered/Simple BufferManager
-            if hasattr(bs, "buffer_manager") and bs.buffer_manager is not None:
-                bm = bs.buffer_manager
-                if hasattr(bm, "upd_buffers_all"):
-                    bm.upd_buffers_all()
+        if bs is not None and getattr(bs, "buffer_manager", None) is not None:
+            bm = bs.buffer_manager
+            bm.upd_buffers_all()
 
-                if self.traffic_gen is not None:
-                    for ue in self.ue_collection.GET_ALL_USERS():
-                        ue_id = ue.UE_ID
-                        if hasattr(self.traffic_gen, "generate_packets"):
-                            pkts = self.traffic_gen.generate_packets(
-                                ue_id=ue_id,
-                                current_time=current_time,
-                                update_interval=self.sim_config.update_interval,
-                            )
-                            if pkts and hasattr(bm, "add_packet"):
-                                for pkt in pkts:
-                                    bm.add_packet(ue_id, pkt)
+            if self.sim_config.enable_traffic_gen and self.traffic_gen is not None:
+                for ue in self.ue_collection.GET_ALL_USERS():
+                    ue_id = ue.UE_ID
+                    if self.sim_config.use_legacy_traffic:
+                        if ue_id not in self.traffic_gen.models:
+                            continue
+                    else:
+                        if ue_id not in self.traffic_gen.ue_profiles:
+                            continue
 
-            # Режим прямого буфера базовой станции
-            elif hasattr(bs, "UPD_GLOBAL_BUFFER") and callable(bs.UPD_GLOBAL_BUFFER):
-                bs.UPD_GLOBAL_BUFFER(current_time)
-
-            if self.sim_config.enable_traffic_gen and hasattr(bs, "GEN_TRFFC"):
-                try:
-                    bs.GEN_TRFFC(current_time, self.sim_config.update_interval)
-                except Exception:
-                    pass
+                    pkts = self.traffic_gen.generate_packets(
+                        ue_id=ue_id,
+                        current_time=current_time,
+                        update_interval=self.sim_config.update_interval,
+                    )
+                    if pkts:
+                        for pkt in pkts:
+                            bm.add_packet(ue_id, pkt)
 
         # 3. Вызов планировщика
         users = self.ue_collection.GET_USERS_FOR_SCHEDULER()

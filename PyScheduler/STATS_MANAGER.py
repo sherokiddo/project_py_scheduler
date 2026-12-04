@@ -32,6 +32,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
 
+import GLOBALS
 import numpy as np
 
 
@@ -221,10 +222,10 @@ class LevelsConfig:
     pdcch: MetricLevel = MetricLevel.NONE
     qos: MetricLevel = MetricLevel.BASIC
     buffer: MetricLevel = MetricLevel.BASIC
-    channel: MetricLevel = MetricLevel.NONE
-    mobility: MetricLevel = MetricLevel.NONE
-    traffic: MetricLevel = MetricLevel.NONE
-    harq: MetricLevel = MetricLevel.NONE
+    channel: Optional[MetricLevel] = None
+    mobility: Optional[MetricLevel] = None
+    traffic: Optional[MetricLevel] = None
+    harq: Optional[MetricLevel] = None
 
     custom_levels: Dict[str, MetricLevel] = field(default_factory=dict)
 
@@ -235,6 +236,8 @@ class LevelsConfig:
             return self.custom_levels[cname]
         if hasattr(self, cname):
             val = getattr(self, cname)
+            if val is None:
+                return default
             if isinstance(val, MetricLevel):
                 return val
             return MetricLevel.from_value(val)
@@ -294,12 +297,12 @@ class StatsManagerConfig:
     scheduler_level: Union[MetricLevel, str] = MetricLevel.BASIC
     amc_level: Union[MetricLevel, str] = MetricLevel.BASIC
     pdcch_level: Union[MetricLevel, str] = MetricLevel.NONE
-    qos_level: Union[MetricLevel, str] = MetricLevel.BASIC
+    qos_level: Union[MetricLevel, str] = MetricLevel.NONE
     buffer_level: Union[MetricLevel, str] = MetricLevel.BASIC
-    channel_level: Union[MetricLevel, str] = MetricLevel.NONE
-    mobility_level: Union[MetricLevel, str] = MetricLevel.NONE
-    traffic_level: Union[MetricLevel, str] = MetricLevel.NONE
-    harq_level: Union[MetricLevel, str] = MetricLevel.NONE
+    channel_level: Optional[Union[MetricLevel, str]] = None
+    mobility_level: Optional[Union[MetricLevel, str]] = None
+    traffic_level: Optional[Union[MetricLevel, str]] = None
+    harq_level: Optional[Union[MetricLevel, str]] = None
 
     def to_statistics_config(self) -> StatisticsConfig:
         """Преобразование legacy-конфига в актуальный StatisticsConfig."""
@@ -309,10 +312,10 @@ class StatsManagerConfig:
             pdcch=MetricLevel.from_value(self.pdcch_level),
             qos=MetricLevel.from_value(self.qos_level),
             buffer=MetricLevel.from_value(self.buffer_level),
-            channel=MetricLevel.from_value(self.channel_level),
-            mobility=MetricLevel.from_value(self.mobility_level),
-            traffic=MetricLevel.from_value(self.traffic_level),
-            harq=MetricLevel.from_value(self.harq_level),
+            channel=MetricLevel.from_value(self.channel_level) if self.channel_level is not None else None,
+            mobility=MetricLevel.from_value(self.mobility_level) if self.mobility_level is not None else None,
+            traffic=MetricLevel.from_value(self.traffic_level) if self.traffic_level is not None else None,
+            harq=MetricLevel.from_value(self.harq_level) if self.harq_level is not None else None,
         )
         return StatisticsConfig(
             enabled=self.enabled,
@@ -454,20 +457,20 @@ class LegacySchedulerCollector(BaseStatsCollector):
             active_count = len(active_ues)
             eligible_count = len(allocation) if allocation else active_count
 
-            # Вычисление выделенных RB
+            # Вычисление выделенных RB (allocation[ue_id] хранит индексы RB)
             if "total_allocated_rbs" in stats:
                 allocated_rbs = stats["total_allocated_rbs"]
             else:
-                allocated_rbs = sum(len(rbs) * 2 for rbs in allocation.values())
+                allocated_rbs = sum(len(rbs) for rbs in allocation.values())
 
             avg_rbs = (allocated_rbs / active_count) if active_count > 0 else 0.0
 
             # Расчет использования PRB из сетки, если доступна
             total_rbs = 50  # дефолт для 10 MHz
             grid = getattr(self.scheduler, "lte_grid", None)
-            if grid is not None and hasattr(grid, "num_rb"):
-                total_rbs = getattr(grid, "num_rb", 50)
-            prb_util = (allocated_rbs / (total_rbs * 2) * 100.0) if total_rbs > 0 else 0.0
+            if grid is not None:
+                total_rbs = getattr(grid, "rb_per_slot", getattr(grid, "num_rb", 50))
+            prb_util = (allocated_rbs / total_rbs * 100.0) if total_rbs > 0 else 0.0
 
             return {
                 "tti": tti,
@@ -485,15 +488,7 @@ class LegacySchedulerCollector(BaseStatsCollector):
 
     def collect_aggregated(self, tti: int, level: MetricLevel) -> Dict[str, Any]:
         if level == MetricLevel.NONE:
-            return {
-                "sch_eligible_ue_count": 0,
-                "sch_active_ue_count": 0,
-                "dl_rb_allocated_count": 0,
-                "dl_rb_per_ue_avg": 0.0,
-                "dl_prb_utilization_pct": 0.0,
-                "buffer_size_sum_bytes": 0,
-                "sch_total_time_us": 0.0,
-            }
+            return {}
 
         data = self._read_snapshot(tti)
         if not data:
@@ -523,6 +518,19 @@ class LegacySchedulerCollector(BaseStatsCollector):
             ratio = round((active / eligible) * 100.0, 2) if eligible > 0 else 0.0
             algo_name = getattr(self.scheduler, "algorithm", None) or self.scheduler.__class__.__name__
 
+            priority_list = data.get("sch_priority_list", [])
+            if priority_list:
+                priority_values = [float(u.get("priority", 0.0)) for u in priority_list]
+                p_min = round(min(priority_values), 4)
+                p_max = round(max(priority_values), 4)
+                mean_p = sum(priority_values) / len(priority_values)
+                var_p = sum((x - mean_p) ** 2 for x in priority_values) / len(priority_values)
+                p_std = round(var_p ** 0.5, 2) if len(priority_values) >= 2 else 0.0
+            else:
+                p_min = data.get("sch_priority_min", 0.0)
+                p_max = data.get("sch_priority_max", 0.0)
+                p_std = data.get("sch_priority_std", 0.0)
+
             metrics.update({
                 "sch_algorithm": str(algo_name),
                 "sch_eligible_to_active_ratio": ratio,
@@ -531,9 +539,9 @@ class LegacySchedulerCollector(BaseStatsCollector):
                 "sch_priority_list_size": data.get("sch_priority_list_size", eligible),
                 "sch_pdcch_blocked_count": data.get("sch_pdcch_blocked_count", 0),
                 "sch_avg_priority_value": data.get("sch_avg_priority_value", 0.0),
-                "sch_priority_min": data.get("sch_priority_min", 0.0),
-                "sch_priority_max": data.get("sch_priority_max", 0.0),
-                "sch_priority_std": data.get("sch_priority_std", 0.0),
+                "sch_priority_min": p_min,
+                "sch_priority_max": p_max,
+                "sch_priority_std": p_std,
             })
 
         return metrics
@@ -543,34 +551,63 @@ class LegacySchedulerCollector(BaseStatsCollector):
             return None
 
         detailed = {}
-        # 1. Попытка чтения из get_stats()["detailed"]
+        snap: Dict[str, Any] = {}
         if hasattr(self.scheduler, "get_stats") and callable(self.scheduler.get_stats):
             try:
-                snap = self.scheduler.get_stats()
-                if "detailed" in snap and isinstance(snap["detailed"], Mapping):
-                    for ue_id, u_info in snap["detailed"].items():
-                        detailed[ue_id] = {
-                            "rb_allocated": u_info.get("rb_allocated", 0),
-                            "cce_allocated": u_info.get("cce_allocated", 0),
-                            "priority": u_info.get("priority", 0.0),
-                        }
-                    return detailed
+                raw_snap = self.scheduler.get_stats()
+                if isinstance(raw_snap, Mapping):
+                    snap = dict(raw_snap)
+                    if "detailed" in snap and isinstance(snap["detailed"], Mapping):
+                        for ue_id, u_info in snap["detailed"].items():
+                            detailed[ue_id] = {
+                                "rb_allocated": u_info.get("rb_allocated", 0),
+                                "cce_allocated": u_info.get("cce_allocated", 0),
+                                "priority": u_info.get("priority", 0.0),
+                            }
+                        return detailed
             except Exception:
                 pass
 
-        # 2. Чтение из _last_result
-        res = self._last_result or getattr(self.scheduler, "_last_schedule_result", None)
-        if isinstance(res, Mapping):
-            allocation = res.get("allocation", {})
-            stats = res.get("statistics", {})
-            user_tp = stats.get("user_throughput", {})
+        priority_list = snap.get("sch_priority_list", [])
+        ue_priorities = {
+            u["UE_ID"]: u.get("priority", 0.0)
+            for u in priority_list
+            if isinstance(u, Mapping) and "UE_ID" in u
+        }
+        if not ue_priorities and isinstance(snap.get("ue_priorities"), Mapping):
+            ue_priorities = dict(snap["ue_priorities"])
 
-            for ue_id, rbs in allocation.items():
-                rb_cnt = len(rbs) * 2
-                detailed[ue_id] = {
-                    "rb_allocated": rb_cnt,
-                    "throughput_bps": user_tp.get(ue_id, 0),
-                }
+        ue_buffer_sizes = snap.get("ue_buffer_sizes", {}) if isinstance(snap.get("ue_buffer_sizes"), Mapping) else {}
+        ue_transmitted_bits = snap.get("ue_transmitted_bits", {}) if isinstance(snap.get("ue_transmitted_bits"), Mapping) else {}
+
+        res = self._last_result or getattr(self.scheduler, "_last_schedule_result", None)
+        allocation: Dict[Any, Any] = {}
+        user_tp: Dict[Any, Any] = {}
+        if isinstance(res, Mapping):
+            allocation = res.get("allocation", {}) or {}
+            stats = res.get("statistics", {}) or {}
+            user_tp = stats.get("user_throughput", {}) or {}
+        elif hasattr(self.scheduler, "_last_allocation") and isinstance(self.scheduler._last_allocation, Mapping):
+            allocation = dict(self.scheduler._last_allocation)
+
+        all_ue_ids = (
+            set(ue_priorities.keys())
+            | set(ue_buffer_sizes.keys())
+            | set(ue_transmitted_bits.keys())
+            | set(allocation.keys())
+            | set(user_tp.keys())
+        )
+
+        for ue_id in all_ue_ids:
+            entry: Dict[str, Any] = {
+                "priority": ue_priorities.get(ue_id, 0.0),
+                "rb_allocated": len(allocation.get(ue_id, [])),
+                "buffer_size_bytes": ue_buffer_sizes.get(ue_id, 0),
+                "bits_transmitted": ue_transmitted_bits.get(ue_id, 0),
+            }
+            if ue_id in user_tp:
+                entry["throughput_bps"] = user_tp[ue_id]
+            detailed[ue_id] = entry
 
         return detailed if detailed else None
 
@@ -587,14 +624,57 @@ class LegacyAmcCollector(BaseStatsCollector):
     def _get_amc_module(self):
         return getattr(self.scheduler, "amc", None)
 
+    @staticmethod
+    def _safe_stats_from_dict(
+        values_dict: Mapping,
+        prefix: str,
+        precision: int = 2,
+        scale: float = 1.0,
+        filter_zeros: bool = True,
+    ) -> Dict[str, float]:
+        if not values_dict:
+            return {
+                f"{prefix}_min": 0.0,
+                f"{prefix}_max": 0.0,
+                f"{prefix}_avg": 0.0,
+                f"{prefix}_std": 0.0,
+            }
+        if filter_zeros:
+            vals = [float(v) / scale for v in values_dict.values() if v is not None and v > 0]
+        else:
+            vals = [float(v) / scale for v in values_dict.values() if v is not None]
+        if not vals:
+            return {
+                f"{prefix}_min": 0.0,
+                f"{prefix}_max": 0.0,
+                f"{prefix}_avg": 0.0,
+                f"{prefix}_std": 0.0,
+            }
+        min_v = min(vals)
+        max_v = max(vals)
+        avg_v = sum(vals) / len(vals)
+        var_v = sum((x - avg_v) ** 2 for x in vals) / len(vals)
+        std_v = var_v ** 0.5
+        return {
+            f"{prefix}_min": round(min_v, precision),
+            f"{prefix}_max": round(max_v, precision),
+            f"{prefix}_avg": round(avg_v, precision),
+            f"{prefix}_std": round(std_v, precision),
+        }
+
+    @staticmethod
+    def _cv_pct(values: List[float]) -> float:
+        if not values or len(values) < 2:
+            return 0.0
+        mean_v = sum(values) / len(values)
+        if mean_v == 0.0:
+            return 0.0
+        var_v = sum((x - mean_v) ** 2 for x in values) / len(values)
+        return round((var_v ** 0.5 / mean_v) * 100.0, 2)
+
     def collect_aggregated(self, tti: int, level: MetricLevel) -> Dict[str, Any]:
         if level == MetricLevel.NONE:
-            return {
-                "amc_total_bits_transmitted": 0,
-                "amc_avg_cqi": 0.0,
-                "amc_avg_bits_per_rb": 0.0,
-                "amc_spectral_efficiency_bps_hz": 0.0,
-            }
+            return {}
 
         amc = self._get_amc_module()
         # 1. Если есть amc.get_stats()
@@ -602,12 +682,109 @@ class LegacyAmcCollector(BaseStatsCollector):
             try:
                 snap = amc.get_stats()
                 if isinstance(snap, Mapping):
-                    return {
-                        "amc_total_bits_transmitted": snap.get("amc_total_bits_transmitted", 0),
-                        "amc_avg_cqi": snap.get("amc_avg_cqi", 0.0),
-                        "amc_avg_bits_per_rb": snap.get("amc_avg_bits_per_rb", 0.0),
-                        "amc_spectral_efficiency_bps_hz": snap.get("amc_spectral_efficiency_bps_hz", 0.0),
+                    cap_bits = snap.get("dl_capacity_bits_sum_tti", 0)
+                    tx_bits = snap.get(
+                        "dl_transmitted_bits_sum_tti",
+                        snap.get("amc_total_bits_transmitted", 0),
+                    )
+                    tput_kbps = snap.get("dl_throughput_sum_kbps", 0.0)
+                    bits_per_rb = snap.get(
+                        "dl_bits_per_rb_avg",
+                        snap.get("amc_avg_bits_per_rb", 0.0),
+                    )
+                    cqi_avg = snap.get(
+                        "dl_cqi_wb_avg_idx",
+                        snap.get("amc_avg_cqi", 0.0),
+                    )
+                    sinr_avg = snap.get("dl_sinr_avg", 0.0)
+
+                    metrics: Dict[str, Any] = {
+                        "dl_bits_per_rb_avg": bits_per_rb,
+                        "dl_capacity_bits_sum_tti": cap_bits,
+                        "dl_transmitted_bits_sum_tti": tx_bits,
+                        "dl_throughput_sum_kbps": tput_kbps,
+                        "dl_cqi_wb_avg_idx": cqi_avg,
+                        "dl_sinr_avg": sinr_avg,
                     }
+
+                    if level >= MetricLevel.ADVANCED:
+                        ue_throughputs = snap.get("dl_ue_throughputs", {}) or {}
+                        ue_cqi = snap.get("ue_cqi", {}) or {}
+                        ue_sinr = snap.get("ue_sinr", {}) or {}
+                        ue_rb = snap.get("ue_rb_allocated", {}) or {}
+
+                        metrics.update(self._safe_stats_from_dict(
+                            ue_throughputs, "dl_throughput_kbps", precision=2, scale=1000.0, filter_zeros=True
+                        ))
+                        metrics.update(self._safe_stats_from_dict(
+                            ue_cqi, "dl_cqi_wb_idx", precision=0, filter_zeros=False
+                        ))
+                        metrics.update(self._safe_stats_from_dict(
+                            ue_sinr, "dl_sinr", precision=2, filter_zeros=False
+                        ))
+
+                        # RB efficiency
+                        grid = getattr(self.scheduler, "lte_grid", None)
+                        total_rbs = getattr(grid, "rb_per_slot", getattr(grid, "num_rb", 50)) if grid else 50
+                        alloc_rbs = sum(ue_rb.values()) if ue_rb else 0
+                        if alloc_rbs == 0 and hasattr(self.scheduler, "get_stats"):
+                            try:
+                                alloc_rbs = self.scheduler.get_stats().get("dl_rb_allocated_count", 0)
+                            except Exception:
+                                pass
+                        rb_util = (tx_bits / cap_bits * 100.0) if cap_bits > 0 else 0.0
+                        wasted = int(alloc_rbs * (1.0 - tx_bits / cap_bits)) if cap_bits > 0 else 0
+                        metrics.update({
+                            "dl_rb_utilization_pct": round(rb_util, 2),
+                            "dl_rb_wasted_count": wasted,
+                            "dl_rb_idle_count": total_rbs - alloc_rbs,
+                        })
+
+                        # Spectral efficiency
+                        bw_mhz = getattr(grid, "bandwidth", 10.0) if grid else 10.0
+                        bw_hz = bw_mhz * 1_000_000.0
+                        if bw_hz > 0:
+                            active_tps = [float(tp) for tp in ue_throughputs.values() if tp > 0]
+                            se_total = (float(tput_kbps) * 1000.0) / bw_hz
+                            se_per_ue = [tp / bw_hz for tp in active_tps]
+                            se_avg = (sum(se_per_ue) / len(se_per_ue)) if se_per_ue else 0.0
+                            se_peak = max(se_per_ue) if se_per_ue else 0.0
+                            cv_se = self._cv_pct(se_per_ue)
+                        else:
+                            se_total = se_avg = se_peak = cv_se = 0.0
+
+                        metrics.update({
+                            "dl_spectral_efficiency_bps_hz": round(se_total, 4),
+                            "dl_spectral_efficiency_avg_ue": round(se_avg, 4),
+                            "dl_spectral_efficiency_peak": round(se_peak, 4),
+                            "dl_throughput_cv_pct": self._cv_pct([float(tp) for tp in ue_throughputs.values() if tp > 0]),
+                            "dl_cqi_cv_pct": self._cv_pct([float(c) for c in ue_cqi.values() if c > 0]),
+                            "dl_sinr_cv_pct": self._cv_pct([float(s) for s in ue_sinr.values() if s > 0]),
+                            "dl_rb_allocation_cv_pct": self._cv_pct([float(r) for r in ue_rb.values() if r > 0]),
+                            "dl_spectral_efficiency_cv_pct": cv_se,
+                        })
+
+                        # Fairness (по мгновенному throughput из ue_throughputs)
+                        if len(ue_throughputs) >= 2:
+                            tps = [float(v) for v in ue_throughputs.values()]
+                            s_tp = sum(tps)
+                            s_sq = sum(x * x for x in tps)
+                            jain = round((s_tp * s_tp) / (len(tps) * s_sq), 4) if (s_tp > 0 and s_sq > 0) else None
+                            mean_tp = s_tp / len(tps)
+                            var_tp = sum((x - mean_tp) ** 2 for x in tps) / len(tps)
+                            metrics.update({
+                                "dl_fairness_jain_index": jain,
+                                "dl_throughput_variance": round(var_tp, 2),
+                                "dl_throughput_std": round(var_tp ** 0.5, 2),
+                            })
+                        elif ue_throughputs:
+                            metrics.update({
+                                "dl_fairness_jain_index": 1.0,
+                                "dl_throughput_variance": 0.0,
+                                "dl_throughput_std": 0.0,
+                            })
+
+                    return metrics
             except Exception:
                 pass
 
@@ -623,36 +800,66 @@ class LegacyAmcCollector(BaseStatsCollector):
             spec_eff = (avg_tp / (bw_mhz * 1e6)) if bw_mhz > 0 else 0.0
 
             return {
-                "amc_total_bits_transmitted": eff_bits,
-                "amc_avg_cqi": round(stats.get("avg_cqi", 0.0), 2),
-                "amc_avg_bits_per_rb": round(stats.get("avg_bits_per_rb", 0.0), 2),
-                "amc_spectral_efficiency_bps_hz": round(spec_eff, 4),
+                "dl_bits_per_rb_avg": round(stats.get("avg_bits_per_rb", 0.0), 2),
+                "dl_capacity_bits_sum_tti": stats.get("total_capacity_bits", 0),
+                "dl_transmitted_bits_sum_tti": eff_bits,
+                "dl_throughput_sum_kbps": round(avg_tp / 1000.0, 2),
+                "dl_cqi_wb_avg_idx": round(stats.get("avg_cqi", 0.0), 2),
+                "dl_sinr_avg": round(stats.get("avg_sinr", 0.0), 2),
+                "dl_spectral_efficiency_bps_hz": round(spec_eff, 4),
             }
 
         return {
-            "amc_total_bits_transmitted": 0,
-            "amc_avg_cqi": 0.0,
-            "amc_avg_bits_per_rb": 0.0,
-            "amc_spectral_efficiency_bps_hz": 0.0,
+            "dl_bits_per_rb_avg": 0.0,
+            "dl_capacity_bits_sum_tti": 0,
+            "dl_transmitted_bits_sum_tti": 0,
+            "dl_throughput_sum_kbps": 0.0,
+            "dl_cqi_wb_avg_idx": 0.0,
+            "dl_sinr_avg": 0.0,
         }
 
     def collect_detailed(self, tti: int, level: MetricLevel) -> Optional[Dict[Any, Dict[str, Any]]]:
         if level < MetricLevel.FULL:
             return None
 
-        detailed = {}
+        detailed: Dict[Any, Dict[str, Any]] = {}
         amc = self._get_amc_module()
         if amc is not None and hasattr(amc, "get_stats") and callable(amc.get_stats):
             try:
                 snap = amc.get_stats()
-                for ue_id, u in snap.get("detailed", {}).items():
-                    detailed[ue_id] = {
-                        "cqi": u.get("cqi", 0),
-                        "bits_per_rb": u.get("bits_per_rb", 0),
-                        "modulation_order": u.get("modulation_order", 0),
-                        "code_rate": u.get("code_rate", 0.0),
-                    }
-                return detailed
+                if isinstance(snap, Mapping):
+                    if "detailed" in snap and isinstance(snap["detailed"], Mapping):
+                        for ue_id, u in snap["detailed"].items():
+                            detailed[ue_id] = {
+                                "cqi": u.get("cqi", 0),
+                                "bits_per_rb": u.get("bits_per_rb", 0),
+                                "modulation_order": u.get("modulation_order", 0),
+                                "code_rate": u.get("code_rate", 0.0),
+                            }
+                        return detailed if detailed else None
+
+                    ue_throughputs = snap.get("dl_ue_throughputs", {}) or {}
+                    ue_cqi = snap.get("ue_cqi", {}) or {}
+                    ue_cqi_sbb = snap.get("ue_cqi_sbb", {}) or {}
+                    ue_sinr = snap.get("ue_sinr", {}) or {}
+                    ue_rb = snap.get("ue_rb_allocated", {}) or {}
+
+                    all_ue_ids = (
+                        set(ue_throughputs.keys())
+                        | set(ue_cqi.keys())
+                        | set(ue_cqi_sbb.keys())
+                        | set(ue_sinr.keys())
+                        | set(ue_rb.keys())
+                    )
+                    for ue_id in all_ue_ids:
+                        detailed[ue_id] = {
+                            "cqi": ue_cqi.get(ue_id, 0),
+                            "cqi_sbb": ue_cqi_sbb.get(ue_id, []),
+                            "sinr": ue_sinr.get(ue_id, 0.0),
+                            "rb_allocated": ue_rb.get(ue_id, 0),
+                            "throughput_bps": ue_throughputs.get(ue_id, 0),
+                        }
+                    return detailed if detailed else None
             except Exception:
                 pass
 
@@ -691,51 +898,180 @@ class LegacyPdcchCollector(BaseStatsCollector):
         if pdcch is not None and hasattr(pdcch, "get_stats") and callable(pdcch.get_stats):
             try:
                 snap = pdcch.get_stats()
-                return {
-                    "pdcch_cce_total": snap.get("pdcch_cce_total", 0),
-                    "pdcch_cce_used": snap.get("pdcch_cce_used", 0),
-                    "pdcch_cce_utilization_pct": snap.get("pdcch_cce_utilization_pct", 0.0),
-                    "pdcch_blocked_ue_count": snap.get("pdcch_blocked_ue_count", 0),
-                }
+                if isinstance(snap, Mapping):
+                    metrics: Dict[str, Any] = {
+                        "pdcch_cce_total_count": snap.get(
+                            "pdcch_cce_total_count", snap.get("pdcch_cce_total", 0)
+                        ),
+                        "pdcch_cce_allocated_count": snap.get(
+                            "pdcch_cce_allocated_count", snap.get("pdcch_cce_used", 0)
+                        ),
+                    }
+                    if level >= MetricLevel.ADVANCED:
+                        metrics["pdcch_cce_utilization_pct"] = snap.get("pdcch_cce_utilization_pct", 0.0)
+                    return metrics
             except Exception:
                 pass
 
-        return {
-            "pdcch_cce_total": 0,
-            "pdcch_cce_used": 0,
-            "pdcch_cce_utilization_pct": 0.0,
-            "pdcch_blocked_ue_count": 0,
+        metrics = {
+            "pdcch_cce_total_count": 0,
+            "pdcch_cce_allocated_count": 0,
         }
+        if level >= MetricLevel.ADVANCED:
+            metrics["pdcch_cce_utilization_pct"] = 0.0
+        return metrics
+
+    def collect_detailed(self, tti: int, level: MetricLevel) -> Optional[Dict[Any, Dict[str, Any]]]:
+        if level < MetricLevel.FULL:
+            return None
+
+        pdcch = self._get_pdcch()
+        if pdcch is not None and hasattr(pdcch, "get_stats") and callable(pdcch.get_stats):
+            try:
+                snap = pdcch.get_stats()
+                if isinstance(snap, Mapping):
+                    ue_cce = snap.get("pdcch_ue_cce_allocations", {})
+                    if isinstance(ue_cce, Mapping) and ue_cce:
+                        return {
+                            ue_id: {"cce_allocated": int(cce_cnt)}
+                            for ue_id, cce_cnt in ue_cce.items()
+                        }
+            except Exception:
+                pass
+        return None
+
+
+def _resolve_buffer_manager(buffer_provider: Any) -> Any:
+    """Извлечь IBufferManager из переданного провайдера (BaseStation или BufferManager)."""
+    if buffer_provider is None:
+        return None
+    if hasattr(buffer_provider, "get_stats") and callable(buffer_provider.get_stats):
+        return buffer_provider
+    bm = getattr(buffer_provider, "buffer_manager", None)
+    if bm is not None:
+        return bm
+    return buffer_provider
+
+
+def _extract_qos_snapshot(tti: int, buffer_provider: Any) -> Optional[Dict[str, Any]]:
+    """Построить снимок QoS (per-UE-per-QCI) из LayeredBufferManager.get_stats()."""
+    bm = _resolve_buffer_manager(buffer_provider)
+    if bm is None or not (hasattr(bm, "get_stats") and callable(bm.get_stats)):
+        return None
+
+    buffer_stats = bm.get_stats()
+    if not isinstance(buffer_stats, Mapping):
+        return None
+
+    ue_buffer_size_per_qci = buffer_stats.get("buffer_size_per_ue_per_qci") or {}
+    ue_transmitted_bytes_per_qci = buffer_stats.get("extracted_bytes_per_ue_per_qci") or {}
+    ue_packets_ext_per_qci = buffer_stats.get("packets_ext_per_ue_per_qci") or {}
+    ue_packets_ext_late_per_qci = buffer_stats.get("packets_ext_late_per_ue_per_qci") or {}
+    ue_packets_added_per_qci = buffer_stats.get("packets_added_per_ue_per_qci") or {}
+    ue_packets_dropped_per_qci = buffer_stats.get("packets_dropped_per_ue_per_qci") or {}
+    ue_packets_expired_per_qci = buffer_stats.get("packets_expired_per_ue_per_qci") or {}
+    ue_oldest_delay_per_qci = buffer_stats.get("oldest_delay_per_ue_per_qci") or {}
+    avg_delay_per_ue_per_qci = buffer_stats.get("avg_delay_per_ue_per_qci") or {}
+
+    all_ue_ids = (
+        set(ue_buffer_size_per_qci.keys())
+        | set(ue_transmitted_bytes_per_qci.keys())
+        | set(ue_packets_ext_per_qci.keys())
+        | set(ue_packets_ext_late_per_qci.keys())
+        | set(ue_packets_added_per_qci.keys())
+        | set(ue_packets_dropped_per_qci.keys())
+        | set(ue_packets_expired_per_qci.keys())
+        | set(ue_oldest_delay_per_qci.keys())
+        | set(avg_delay_per_ue_per_qci.keys())
+    )
+
+    if not all_ue_ids:
+        return None
+
+    qos_snapshot: Dict[str, Any] = {"tti": tti, "qos_ue_metrics": {}}
+    for ue_id in all_ue_ids:
+        qos_snapshot["qos_ue_metrics"][str(ue_id)] = {
+            "buffer_size": ue_buffer_size_per_qci.get(ue_id, {}),
+            "bytes_transmitted": ue_transmitted_bytes_per_qci.get(ue_id, {}),
+            "packets_transmitted": ue_packets_ext_per_qci.get(ue_id, {}),
+            "late_packets_transmitted": ue_packets_ext_late_per_qci.get(ue_id, {}),
+            "packets_added": ue_packets_added_per_qci.get(ue_id, {}),
+            "packets_dropped": ue_packets_dropped_per_qci.get(ue_id, {}),
+            "packets_expired": ue_packets_expired_per_qci.get(ue_id, {}),
+            "hol_delay": ue_oldest_delay_per_qci.get(ue_id, {}),
+            "avg_delay": avg_delay_per_ue_per_qci.get(ue_id, {}),
+        }
+
+    return qos_snapshot
 
 
 class LegacyBufferCollector(BaseStatsCollector):
     """
-    Адаптер телеметрии буферов базовой станции и очередей QoS.
-    Поддерживает как BaseStation.GET_GLOBAL_BUFFER_STATUS(),
-    так и IBufferManager / LayeredBufferManager.
+    Адаптер телеметрии буферов базовой станции и очередей.
+    Поддерживает SimpleBufferManager / LayeredBufferManager (через get_stats()),
+    а также legacy-провайдеры.
     """
 
-    def __init__(self, buffer_provider: Any, manager: Any = None):
+    def __init__(self, buffer_provider: Any, manager: Any = None, include_qos: bool = True):
         super().__init__(name="buffer")
         self.buffer_provider = buffer_provider
         self.manager = manager
+        self._include_qos = include_qos
 
     def collect_aggregated(self, tti: int, level: MetricLevel) -> Dict[str, Any]:
         if level == MetricLevel.NONE:
-            return {
-                "buf_occupancy_total_bytes": 0,
-                "buf_total_packets": 0,
-                "buf_dropped_packets": 0,
-                "buf_expired_packets": 0,
-                "buf_avg_packet_delay_ms": 0.0,
-                "buf_max_hol_delay_ms": 0.0,
-            }
+            return {}
 
-        bp = self.buffer_provider
+        bp = _resolve_buffer_manager(self.buffer_provider)
         if bp is None:
             return {}
 
-        # 1. Если это BaseStation с методом GET_GLOBAL_BUFFER_STATUS
+        # 1. Актуальный контракт SimpleBufferManager / LayeredBufferManager: get_stats()
+        if hasattr(bp, "get_stats") and callable(bp.get_stats):
+            try:
+                st = bp.get_stats()
+                if isinstance(st, Mapping):
+                    avg_delays: List[float] = []
+                    max_delays: List[float] = []
+
+                    if isinstance(st.get("avg_delay_per_ue"), Mapping):
+                        avg_delays = [
+                            float(v) for v in st["avg_delay_per_ue"].values()
+                            if v is not None and v > 0
+                        ]
+                        max_delays = [
+                            float(v) for v in st.get("oldest_delay_per_ue", {}).values()
+                            if v is not None
+                        ]
+                    elif isinstance(st.get("avg_delay_per_ue_per_qci"), Mapping):
+                        for qci_map in st["avg_delay_per_ue_per_qci"].values():
+                            if isinstance(qci_map, Mapping):
+                                avg_delays.extend(
+                                    float(v) for v in qci_map.values() if v is not None and v > 0
+                                )
+                        for qci_map in st.get("oldest_delay_per_ue_per_qci", {}).values():
+                            if isinstance(qci_map, Mapping):
+                                max_delays.extend(
+                                    float(v) for v in qci_map.values() if v is not None
+                                )
+
+                    avg_delay = round(sum(avg_delays) / len(avg_delays), 2) if avg_delays else 0.0
+                    max_delay = round(max(max_delays), 2) if max_delays else 0.0
+
+                    return {
+                        "buf_occupancy_total_bytes": st.get("total_buffer_size", 0),
+                        "buf_packets_added": st.get("total_packets_added", 0),
+                        "buf_dropped_packets": (
+                            st.get("total_packets_dropped", 0) + st.get("global_packets_dropped", 0)
+                        ),
+                        "buf_expired_packets": st.get("total_packets_expired", 0),
+                        "buf_avg_packet_delay_ms": avg_delay,
+                        "buf_max_hol_delay_ms": max_delay,
+                    }
+            except Exception:
+                pass
+
+        # 2. Fallback: если это мок BaseStation с методом GET_GLOBAL_BUFFER_STATUS
         if hasattr(bp, "GET_GLOBAL_BUFFER_STATUS") and callable(bp.GET_GLOBAL_BUFFER_STATUS):
             try:
                 status = bp.GET_GLOBAL_BUFFER_STATUS(tti)
@@ -750,7 +1086,7 @@ class LegacyBufferCollector(BaseStatsCollector):
             except Exception:
                 pass
 
-        # 2. Если это BufferManager с методом get_summary()
+        # 3. Fallback: если это мок с методом get_summary()
         if hasattr(bp, "get_summary") and callable(bp.get_summary):
             try:
                 summary = bp.get_summary()
@@ -765,73 +1101,78 @@ class LegacyBufferCollector(BaseStatsCollector):
             except Exception:
                 pass
 
-        # 3. Прямой обход словаря буферов ue_buffers
-        buffers = getattr(bp, "ue_buffers", None)
-        if isinstance(buffers, Mapping):
-            total_size = 0
-            total_pkts = 0
-            for b in buffers.values():
-                if hasattr(b, "GET_UE_STATUS"):
-                    st = b.GET_UE_STATUS(tti)
-                    total_size += st.get("total_size", 0)
-                    total_pkts += st.get("total_packets", 0)
-                elif hasattr(b, "sizes"):
-                    total_size += sum(b.sizes.values()) if isinstance(b.sizes, dict) else 0
-
-            return {
-                "buf_occupancy_total_bytes": total_size,
-                "buf_total_packets": total_pkts,
-                "buf_dropped_packets": 0,
-                "buf_expired_packets": 0,
-                "buf_avg_packet_delay_ms": 0.0,
-                "buf_max_hol_delay_ms": 0.0,
-            }
-
         return {}
 
     def collect_detailed(self, tti: int, level: MetricLevel) -> Optional[Dict[Any, Dict[str, Any]]]:
         if level < MetricLevel.FULL:
             return None
 
-        bp = self.buffer_provider
+        bp = _resolve_buffer_manager(self.buffer_provider)
         if bp is None:
             return None
 
-        detailed = {}
-        # 1. BaseStation с ue_buffers
-        buffers = getattr(bp, "ue_buffers", None)
-        if isinstance(buffers, Mapping):
-            for ue_id, b in buffers.items():
-                if hasattr(b, "GET_UE_STATUS") and callable(b.GET_UE_STATUS):
-                    st = b.GET_UE_STATUS(tti)
-                    per_ue = st.get("per_ue", {}).get(ue_id, {})
-                    detailed[ue_id] = {
-                        "buffer_size_bytes": per_ue.get("size", st.get("total_size", 0)),
-                        "packet_count": per_ue.get("packet_count", st.get("total_packets", 0)),
-                        "avg_delay_ms": per_ue.get("avg_delay", 0.0),
-                        "dropped_packets": per_ue.get("dropped", 0),
-                    }
-                elif hasattr(b, "sizes"):
-                    sz = sum(b.sizes.values()) if isinstance(b.sizes, dict) else 0
-                    detailed[ue_id] = {
-                        "buffer_size_bytes": sz,
-                    }
-            return detailed if detailed else None
+        detailed: Dict[Any, Dict[str, Any]] = {}
+        if hasattr(bp, "get_stats") and callable(bp.get_stats):
+            try:
+                st = bp.get_stats()
+                if isinstance(st, Mapping):
+                    added_per_ue = st.get("packets_added_per_ue", {}) or {}
+                    dropped_per_ue = st.get("packets_dropped_per_ue", {}) or {}
+                    expired_per_ue = st.get("packets_expired_per_ue", {}) or {}
 
-        # 2. BufferManager с get_all_ue_buffers()
-        if hasattr(bp, "get_all_ue_buffers") and callable(bp.get_all_ue_buffers):
-            for ue_id, ub in bp.get_all_ue_buffers().items():
-                detailed[ue_id] = {
-                    "buffer_size_bytes": ub.get_size_bytes() if hasattr(ub, "get_size_bytes") else 0,
-                    "avg_delay_ms": ub.get_avg_delay_ms() if hasattr(ub, "get_avg_delay_ms") else 0.0,
-                }
-            return detailed if detailed else None
+                    if isinstance(st.get("buffer_size_per_ue"), Mapping):
+                        sz_map = st["buffer_size_per_ue"]
+                        avg_map = st.get("avg_delay_per_ue", {}) or {}
+                        hol_map = st.get("oldest_delay_per_ue", {}) or {}
+                        for ue_id in sz_map.keys():
+                            detailed[ue_id] = {
+                                "buffer_size_bytes": sz_map.get(ue_id, 0),
+                                "buf_packets_added": added_per_ue.get(ue_id, 0),
+                                "buf_packets_dropped": dropped_per_ue.get(ue_id, 0),
+                                "buf_packets_expired": expired_per_ue.get(ue_id, 0),
+                                "buf_avg_delay_ms": round(float(avg_map.get(ue_id, 0.0) or 0.0), 2),
+                                "buf_hol_delay_ms": round(float(hol_map.get(ue_id, 0.0) or 0.0), 2),
+                            }
+                        return detailed if detailed else None
+
+                    if isinstance(st.get("buffer_size_per_ue_per_qci"), Mapping):
+                        qci_sz_map = st["buffer_size_per_ue_per_qci"]
+                        for ue_id, per_qci in qci_sz_map.items():
+                            total_sz = sum(per_qci.values()) if isinstance(per_qci, Mapping) else 0
+                            detailed[ue_id] = {
+                                "buffer_size_bytes": total_sz,
+                                "buf_packets_added": added_per_ue.get(ue_id, 0),
+                                "buf_packets_dropped": dropped_per_ue.get(ue_id, 0),
+                                "buf_packets_expired": expired_per_ue.get(ue_id, 0),
+                            }
+                        return detailed if detailed else None
+            except Exception:
+                pass
 
         return None
 
+    def collect_custom_records(self, tti: int, level: MetricLevel) -> Optional[Any]:
+        if not self._include_qos or level == MetricLevel.NONE:
+            return None
+        return _extract_qos_snapshot(tti, self.buffer_provider)
 
-# Алиас для обратной совместимости:
-LegacyQosCollector = LegacyBufferCollector
+
+class LegacyQosCollector(BaseStatsCollector):
+    """
+    Адаптер QoS-телеметрии (per-UE-per-QCI) поверх LayeredBufferManager.get_stats().
+    Управляется отдельным уровнем `qos` в LevelsConfig / StatsManagerConfig.
+    """
+
+    default_level: MetricLevel = MetricLevel.NONE
+
+    def __init__(self, buffer_provider: Any):
+        super().__init__(name="qos")
+        self.buffer_provider = buffer_provider
+
+    def collect_custom_records(self, tti: int, level: MetricLevel) -> Optional[Any]:
+        if level == MetricLevel.NONE:
+            return None
+        return _extract_qos_snapshot(tti, self.buffer_provider)
 
 
 # =============================================================================
@@ -878,9 +1219,13 @@ class ChannelStatsCollector(BaseStatsCollector):
         detailed = {}
         if hasattr(self.channel_source, "GET_ALL_USERS"):
             for ue in self.channel_source.GET_ALL_USERS():
+                raw_sinr = getattr(ue, "SINR", None)
+                sinr_val = round(float(raw_sinr), 2) if raw_sinr is not None else 0.0
+                raw_cqi = getattr(ue, "cqi", None)
+                cqi_val = int(raw_cqi) if raw_cqi is not None else 0
                 detailed[ue.UE_ID] = {
-                    "sinr": round(float(getattr(ue, "SINR", 0.0)), 2),
-                    "cqi": getattr(ue, "cqi", 0),
+                    "ch_sinr": sinr_val,
+                    "ch_cqi": cqi_val,
                 }
         return detailed if detailed else None
 
@@ -900,10 +1245,12 @@ class MobilityStatsCollector(BaseStatsCollector):
         distances = []
         if hasattr(self.mobility_source, "GET_ALL_USERS"):
             for ue in self.mobility_source.GET_ALL_USERS():
-                if hasattr(ue, "velocity"):
-                    speeds.append(float(ue.velocity))
-                if hasattr(ue, "dist_to_BS_2D"):
-                    distances.append(float(ue.dist_to_BS_2D))
+                vel = getattr(ue, "velocity", None)
+                if vel is not None:
+                    speeds.append(float(vel))
+                dist = getattr(ue, "dist_to_BS_2D", None)
+                if dist is not None:
+                    distances.append(float(dist))
 
         if not speeds and not distances:
             return {}
@@ -923,11 +1270,12 @@ class MobilityStatsCollector(BaseStatsCollector):
         detailed = {}
         if hasattr(self.mobility_source, "GET_ALL_USERS"):
             for ue in self.mobility_source.GET_ALL_USERS():
-                pos = getattr(ue, "position", (0.0, 0.0))
+                pos = getattr(ue, "position", None) or (0.0, 0.0)
+                vel = getattr(ue, "velocity", None)
                 detailed[ue.UE_ID] = {
                     "mob_x": round(float(pos[0]), 2),
                     "mob_y": round(float(pos[1]), 2),
-                    "mob_speed_ms": round(float(getattr(ue, "velocity", 0.0)), 2),
+                    "mob_speed_ms": round(float(vel), 2) if vel is not None else 0.0,
                 }
         return detailed if detailed else None
 
@@ -1008,7 +1356,8 @@ class StatsManager:
             self.register_collector(LegacyPdcchCollector(self.scheduler))
 
         if self.buffer_provider is not None:
-            self.register_collector(LegacyBufferCollector(self.buffer_provider, manager=self))
+            self.register_collector(LegacyBufferCollector(self.buffer_provider, manager=self, include_qos=False))
+            self.register_collector(LegacyQosCollector(self.buffer_provider))
 
     # -------------------------------------------------------------------------
     # API Реестра коллекторов (Collector Registry)
@@ -1041,7 +1390,14 @@ class StatsManager:
             self.config.levels.set_level(col_name, MetricLevel.from_value(level))
         elif hasattr(collector, "default_level"):
             # Применяем default_level только если для коллектора нет явно заданного уровня
-            if not hasattr(self.config.levels, col_name) and col_name not in self.config.levels.custom_levels:
+            explicitly_set = (
+                col_name in self.config.levels.custom_levels
+                or (
+                    hasattr(self.config.levels, col_name)
+                    and getattr(self.config.levels, col_name) is not None
+                )
+            )
+            if not explicitly_set:
                 self.config.levels.set_level(col_name, getattr(collector, "default_level"))
 
     def unregister_collector(self, name: str) -> Optional[IStatsCollector]:
@@ -1095,14 +1451,6 @@ class StatsManager:
             level = self.config.levels.get_level(name, MetricLevel.BASIC)
 
             if level == MetricLevel.NONE:
-                # При NONE некоторые коллекторы возвращают дефолтные нули
-                if hasattr(collector, "collect_aggregated"):
-                    try:
-                        zero_snap = collector.collect_aggregated(tti, MetricLevel.NONE)
-                        if isinstance(zero_snap, Mapping):
-                            snapshot.update(zero_snap)
-                    except Exception:
-                        pass
                 continue
 
             # 1. Агрегированные системные метрики
@@ -1278,7 +1626,9 @@ class StatsManager:
                     if k in ("tti", "ue_id"):
                         continue
                     val = u_metrics.get(k, 0)
-                    if isinstance(val, float):
+                    if isinstance(val, (dict, list)):
+                        row[k] = json.dumps(val, ensure_ascii=False)
+                    elif isinstance(val, float):
                         row[k] = str(val).replace(".", ",") if locale == "ru" else val
                     else:
                         row[k] = val
@@ -1307,31 +1657,100 @@ class StatsManager:
         filename = filename or f"{self.config.file_prefix}_qos.csv"
         delimiter = ";" if locale == "ru" else ","
 
-        fieldnames = [
-            "tti", "ue_id", "qci", "tx_packets", "tx_bytes",
-            "dropped_packets", "dropped_bytes", "avg_delay_ms",
-        ]
+        def _fmt(v: Any) -> Any:
+            if isinstance(v, float):
+                return str(v).replace(".", ",") if locale == "ru" else v
+            return v
 
-        rows = []
-        for snap in self.qos_history:
-            tti = snap.get("tti", 0)
-            for item in snap.get("qos_ue_metrics", []):
-                row = {"tti": tti}
-                for fld in fieldnames:
-                    if fld == "tti":
-                        continue
-                    val = item.get(fld, 0)
-                    if isinstance(val, float):
-                        row[fld] = str(val).replace(".", ",") if locale == "ru" else val
-                    else:
-                        row[fld] = val
-                rows.append(row)
+        first_metrics = self.qos_history[0].get("qos_ue_metrics")
+
+        if isinstance(first_metrics, Mapping):
+            fieldnames = [
+                "tti",
+                "ue_id",
+                "qci",
+                "buffer_size",
+                "bits_transmitted",
+                "packets_transmitted",
+                "late_packets_transmitted",
+                "packets_added",
+                "packets_dropped",
+                "packets_expired",
+                "hol_delay",
+                "avg_delay",
+            ]
+            rows = []
+            for snap in self.qos_history:
+                tti = snap.get("tti", 0)
+                qos_map = snap.get("qos_ue_metrics", {})
+                if not isinstance(qos_map, Mapping):
+                    continue
+                for ue_id, metrics in qos_map.items():
+                    buffer_size = metrics.get("buffer_size", {})
+                    bytes_transmitted = metrics.get("bytes_transmitted", {})
+                    packets_transmitted = metrics.get("packets_transmitted", {})
+                    late_packets_transmitted = metrics.get("late_packets_transmitted", {})
+                    packets_added = metrics.get("packets_added", {})
+                    packets_dropped = metrics.get("packets_dropped", {})
+                    packets_expired = metrics.get("packets_expired", {})
+                    hol_delay = metrics.get("hol_delay", {})
+                    avg_delay = metrics.get("avg_delay", {})
+
+                    qci_keys = sorted(
+                        set(buffer_size.keys())
+                        | set(bytes_transmitted.keys())
+                        | set(packets_transmitted.keys())
+                        | set(late_packets_transmitted.keys())
+                        | set(packets_added.keys())
+                        | set(packets_dropped.keys())
+                        | set(packets_expired.keys())
+                        | set(hol_delay.keys())
+                        | set(avg_delay.keys()),
+                        key=str,
+                    )
+
+                    for qci in qci_keys:
+                        tx_bytes = bytes_transmitted.get(qci, 0)
+                        rows.append({
+                            "tti": tti,
+                            "ue_id": ue_id,
+                            "qci": qci,
+                            "buffer_size": buffer_size.get(qci, 0),
+                            "bits_transmitted": GLOBALS.bytes_to_bits(tx_bytes),
+                            "packets_transmitted": packets_transmitted.get(qci, 0),
+                            "late_packets_transmitted": late_packets_transmitted.get(qci, 0),
+                            "packets_added": packets_added.get(qci, 0),
+                            "packets_dropped": packets_dropped.get(qci, 0),
+                            "packets_expired": packets_expired.get(qci, 0),
+                            "hol_delay": _fmt(hol_delay.get(qci, 0)),
+                            "avg_delay": _fmt(avg_delay.get(qci, 0)),
+                        })
+        else:
+            fieldnames = [
+                "tti", "ue_id", "qci", "tx_packets", "tx_bytes",
+                "dropped_packets", "dropped_bytes", "avg_delay_ms",
+            ]
+            rows = []
+            for snap in self.qos_history:
+                tti = snap.get("tti", 0)
+                for item in snap.get("qos_ue_metrics", []):
+                    row = {"tti": tti}
+                    for fld in fieldnames:
+                        if fld == "tti":
+                            continue
+                        row[fld] = _fmt(item.get(fld, 0))
+                    rows.append(row)
+
+        if not rows:
+            return
 
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         with open(filename, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter=delimiter)
             writer.writeheader()
             writer.writerows(rows)
+
+        print(f"[StatsManager] Экспортировано {len(rows)} QoS-записей в {filename}")
 
 
 __all__ = [
