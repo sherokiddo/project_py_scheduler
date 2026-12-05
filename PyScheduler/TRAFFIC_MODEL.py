@@ -40,7 +40,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Dict, List, Optional, Tuple
-from RNG import RandomGenerator
+from RNG import RandomGenerator, RandomProvider, StreamAllocator
 
 import numpy as np
 
@@ -285,7 +285,38 @@ class ITrafficModel(ABC):
             "max_packet_size": self.max_packet_size,
         }
 
+class _TrafficRngStreams:
+    def __init__(
+        self,
+        source: RandomProvider | StreamAllocator | None,
+        scope: str,
+    ):
+        if source is None:
+            source = StreamAllocator()
+        elif isinstance(source, RandomGenerator):
+            scope = f"{scope}:BASE={source.base_stream_idx}"
+            source = StreamAllocator(
+                seed=source.seed,
+                run_idx=source.run_idx,
+                engine=source.engine,
+            )
 
+        self.source = source
+        self.scope = scope
+        self.providers: dict[tuple[int, str], RandomProvider] = {}
+
+    def get(self, ue_id: int, purpose: str) -> RandomProvider:
+        if not isinstance(self.source, StreamAllocator):
+            return self.source
+
+        key = (int(ue_id), purpose)
+        if key not in self.providers:
+            self.providers[key] = self.source.get_provider(
+                "TRAFFIC", f"{self.scope}:{purpose}", key[0]
+            )
+
+        return self.providers[key]
+    
 class PoissonModel(ITrafficModel):
     """
     Пуассоновская модель трафика (stateless).
@@ -301,8 +332,9 @@ class PoissonModel(ITrafficModel):
         packet_rate: float, 
         min_packet_size: int = 150, 
         max_packet_size: int = 1500,
-        rng: Optional[RandomGenerator] = None,
-        stream_offset: int = 0,
+        rng_scope: str = "",
+        rng: Optional[RandomProvider | StreamAllocator] = None,
+    
     ):
         """
         Args:
@@ -310,13 +342,13 @@ class PoissonModel(ITrafficModel):
             min_packet_size: Минимальный размер пакета (байты)
             max_packet_size: Максимальный размер пакета (байты)
             rng: Переданный экземпляр генератора случайных чисел.
-            stream_offset: Начальное смещение потоков этой модели.
         """
         super().__init__(min_packet_size, max_packet_size)
 
         self.packet_rate = packet_rate
         self.rng=rng
-        self.stream_offset = stream_offset
+        self._rng_scope = f"{type(self).__name__}:{rng_scope}"
+        self._rng_streams: _TrafficRngStreams | None = None
 
     def generate_traffic(
         self, 
@@ -334,16 +366,14 @@ class PoissonModel(ITrafficModel):
         if self.packet_rate == 0 or update_interval <= 0:
             return []
 
-        rng = getattr(GLOBALS, "RNG", None)
+        if self._rng_streams is None:
+            source = getattr(GLOBALS, "RNG", None)
+            if source is None:
+                source = self.rng
+            self._rng_streams = _TrafficRngStreams(source, self._rng_scope)
 
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-
-            rng = self.rng
-
-        interval_stream = self.stream_offset + ue_id * 2
-        size_stream = interval_stream + 1
+        interval_rng = self._rng_streams.get(ue_id, "INTERVAL")
+        size_rng = self._rng_streams.get(ue_id, "SIZE")
 
         packets = []
         generate_time = current_time - update_interval
@@ -352,19 +382,17 @@ class PoissonModel(ITrafficModel):
         mean_interval_ms = 1000.0 / self.packet_rate
 
         while generate_time < end_generate:
-            interval = rng.exponential(
+            interval = interval_rng.exponential(
                 mean=mean_interval_ms,
-                stream_offset=interval_stream,
             )
             generate_time += interval
 
             if generate_time > end_generate:
                 break
 
-            packet_size = rng.get_integer(
+            packet_size = size_rng.get_integer(
                 self.min_packet_size,
                 self.max_packet_size - 1,
-                stream_offset=size_stream,
             )
             packets.append(
                 Packet(
@@ -403,8 +431,9 @@ class OnOffModel(ITrafficModel):
         packet_rate: float,
         min_packet_size: int = 150,
         max_packet_size: int = 1500,
-        rng: Optional[RandomGenerator] = None,
-        stream_offset: int = 0,
+        rng_scope: str = "",
+        rng: Optional[RandomProvider | StreamAllocator] = None,
+
     ):
         """
         Args:
@@ -412,7 +441,6 @@ class OnOffModel(ITrafficModel):
             duration_off: Средняя длительность OFF фазы (секунды)
             packet_rate: Интенсивность в ON фазе (пакетов/сек)
             rng: Переданный экземпляр генератора случайных чисел.
-            stream_offset: Начальное смещение потоков этой модели.
         """
         super().__init__(min_packet_size, max_packet_size)
 
@@ -420,7 +448,8 @@ class OnOffModel(ITrafficModel):
         self.duration_off = duration_off
         self.packet_rate = packet_rate
         self.rng = rng
-        self.stream_offset = stream_offset
+        self._rng_scope = f"{type(self).__name__}:{rng_scope}"
+        self._rng_streams: _TrafficRngStreams | None = None
         self._device_states: Dict[int, Dict] = {}
         
 
@@ -486,6 +515,15 @@ class OnOffModel(ITrafficModel):
                     self._switch_to_on(ue_id)
 
         return packets
+    
+    def _get_state_rng(self, ue_id: int) -> RandomProvider:
+        if self._rng_streams is None:
+            source = getattr(GLOBALS, "RNG", None)
+            if source is None:
+                source = self.rng
+            self._rng_streams = _TrafficRngStreams(source, self._rng_scope)
+
+        return self._rng_streams.get(ue_id, "STATE")
 
     def _initialize_state(
         self, 
@@ -495,19 +533,11 @@ class OnOffModel(ITrafficModel):
     ):
         """Инициализация состояния для нового UE"""
 
-        rng = getattr(GLOBALS, "RNG", None)
-
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-
-            rng = self.rng
-
-        state_stream = self.stream_offset + ue_id * 2    
+        rng = self._get_state_rng(ue_id)
 
         initial_state = (
             "ON"
-            if rng.uniform(0.0, 1.0, stream_offset=state_stream) > 0.5
+            if rng.uniform(0.0, 1.0,) > 0.5
             else "OFF"
         )
 
@@ -519,7 +549,6 @@ class OnOffModel(ITrafficModel):
 
         duration_ms = rng.exponential(
             mean=mean_duration,
-            stream_offset=state_stream,
         ) * 1000.0
 
         self._device_states[ue_id] = {
@@ -531,19 +560,11 @@ class OnOffModel(ITrafficModel):
 
     def _switch_to_off(self, ue_id: int):
         """Переключение в OFF состояние"""
-
-        rng = getattr(GLOBALS, "RNG", None)
-
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-            rng = self.rng
-
-        state_stream = self.stream_offset + ue_id * 2
+     
+        rng = self._get_state_rng(ue_id)
 
         duration_ms = rng.exponential(
             mean=self.duration_off,
-            stream_offset=state_stream,
         ) * 1000.0
 
         state = self._device_states[ue_id]
@@ -553,18 +574,10 @@ class OnOffModel(ITrafficModel):
     def _switch_to_on(self, ue_id: int):
         """Переключение в ON состояние"""
 
-        rng = getattr(GLOBALS, "RNG", None)
-
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-            rng = self.rng
-
-        state_stream = self.stream_offset + ue_id * 2
+        rng = self._get_state_rng(ue_id)
 
         duration_ms = rng.exponential(
             mean=self.duration_on,
-            stream_offset=state_stream,
         ) * 1000.0
 
         state = self._device_states[ue_id]
@@ -611,8 +624,8 @@ class MMPPModel(ITrafficModel):
         transition_matrix: np.ndarray,
         min_packet_size: float = 150,
         max_packet_size: float = 1500,
-        rng: Optional[RandomGenerator] = None,
-        stream_offset: int = 0,
+        rng_scope: str = "",
+        rng: Optional[RandomProvider | StreamAllocator] = None,
     ):
         """
         Инициализация MMPP модели трафика.
@@ -622,7 +635,6 @@ class MMPPModel(ITrafficModel):
             min_packet_size: Минимальный размер пакета (по умолчанию 150 байт)
             max_packet_size: Максимальный размер пакета (по умолчанию 1500 байт)
             rng: Переданный экземпляр генератора случайных чисел.
-            stream_offset: Начальное смещение потоков этой модели.
         """
 
         super().__init__(min_packet_size, max_packet_size)
@@ -630,8 +642,17 @@ class MMPPModel(ITrafficModel):
         self.transition_matrix = transition_matrix
         self.packet_rates = packet_rates
         self.rng = rng
-        self.stream_offset = stream_offset
+        self._rng_scope = f"{type(self).__name__}:{rng_scope}"
+        self._rng_streams: _TrafficRngStreams | None = None
         self._device_states: Dict[int, Dict] = {}
+    def _rng_for_ue(self, ue_id: int, purpose: str) -> RandomProvider:
+        if self._rng_streams is None:
+            source = getattr(GLOBALS, "RNG", None)
+            if source is None:
+                source = self.rng
+            self._rng_streams = _TrafficRngStreams(source, self._rng_scope)
+
+        return self._rng_streams.get(ue_id, purpose)
 
     def _get_next_state(
         self, 
@@ -655,18 +676,10 @@ class MMPPModel(ITrafficModel):
         if total_rate == 0:
             return current_state, float("inf")
 
-        rng = getattr(GLOBALS, "RNG", None)
+        rng = self._rng_for_ue(ue_id, "STATE")
 
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-
-            rng = self.rng
-
-        state_stream = self.stream_offset + ue_id * 2
         time_to_transition = rng.exponential(
             mean=1.0 / total_rate,
-            stream_offset=state_stream,
         ) * 1000.0
 
         probabilities = rates / total_rate
@@ -674,7 +687,6 @@ class MMPPModel(ITrafficModel):
         u = rng.uniform(
             0.0,
             1.0,
-            stream_offset=state_stream,
         )
 
         cumulative_probability = 0.0
@@ -715,23 +727,15 @@ class MMPPModel(ITrafficModel):
         if update_interval <= 0:
             return []
 
-        rng = getattr(GLOBALS, "RNG", None)
-
-        if rng is None:
-            if self.rng is None:
-                self.rng = RandomGenerator()
-
-            rng = self.rng
-
-        state_stream = self.stream_offset + ue_id * 2
-        packet_stream = state_stream + 1
+        state_rng = self._rng_for_ue(ue_id, "STATE")
+        packet_rng = self._rng_for_ue(ue_id, "PACKET")
+        
         start_time = current_time - update_interval
 
         if ue_id not in self._device_states:
-            initial_state = rng.get_integer(
+            initial_state = state_rng.get_integer(
                 0,
                 len(self.packet_rates) - 1,
-                stream_offset=state_stream,
             )
 
             next_state, delay = self._get_next_state(
@@ -781,9 +785,8 @@ class MMPPModel(ITrafficModel):
                 generate_time = t
 
                 while generate_time < segment_end:
-                    interval = rng.exponential(
+                    interval = packet_rng.exponential(
                         mean=mean_interval_ms,
-                        stream_offset=packet_stream,
                     )
                     next_time = generate_time + interval
 
@@ -797,10 +800,9 @@ class MMPPModel(ITrafficModel):
 
                     generate_time = next_time
 
-                    packet_size = rng.get_integer(
+                    packet_size = packet_rng.get_integer(
                         self.min_packet_size,
                         self.max_packet_size - 1,
-                        stream_offset=packet_stream,
                     )
 
                     packets.append(
@@ -1118,8 +1120,8 @@ class TrafficModelFactory:
     @staticmethod
     def create_model(
         model_type: str,
-        rng: Optional[RandomGenerator] = None,
-        stream_offset: int = 0,
+        rng: Optional[RandomProvider | StreamAllocator] = None,
+        rng_scope: str = "",
         **kwargs,
     ) -> ITrafficModel:
         """
@@ -1180,13 +1182,13 @@ class TrafficModelFactory:
         if model_type == "Poisson":
             return PoissonModel(
                 rng=rng,
-                stream_offset=stream_offset,
+                rng_scope=rng_scope,
                 **kwargs,
             )
         elif model_type == "OnOff":
             return OnOffModel(
                 rng=rng,
-                stream_offset=stream_offset,
+                rng_scope=rng_scope,
                 **kwargs,
             )
         elif model_type == "MMPP":
@@ -1200,7 +1202,7 @@ class TrafficModelFactory:
                 )
             return MMPPModel(
                 rng=rng,
-                stream_offset=stream_offset,
+                rng_scope=rng_scope,
                 **kwargs,
             )
         elif model_type == "Periodic":
@@ -1298,7 +1300,8 @@ class SimpleGenerator(ITrafficGeneratorInterface):
         """
         """
         self.models: Dict[int, ITrafficModel] = {}
-
+        self._rng_generations: Dict[int, int] = {}
+        
         # Статистика
         self._total_packets_generated = 0
         self._packets_per_ue: Dict[int, int] = {}
@@ -1324,8 +1327,13 @@ class SimpleGenerator(ITrafficGeneratorInterface):
                 "[TRAFFIC] WARNING: Got QCI parameter. SimpleGenerator does not support QoS traffic."
             )
 
+        generation = self._rng_generations.get(ue_id, 0)
+        scope = params.get("rng_scope", "")
+        params["rng_scope"] = f"{scope}:SimpleGenerator:{generation}"
+
         model = TrafficModelFactory.create_model(model_type, **params)
         self.models[ue_id] = model
+        self._rng_generations[ue_id] = generation + 1
 
     def get_statistics(self, ue_id: Optional[int] = None) -> Dict:
         """Статистика генерации"""
@@ -1824,6 +1832,7 @@ class PacketManager(ITrafficGeneratorInterface):
         """
         # UE profiles (multi-bearer support)
         self.ue_profiles: Dict[int, UeTrafficProfile] = {}
+        self._rng_generations: Dict[Tuple[int, int], int] = {}
 
         # Статистика
         self.statistics = TrafficStatistics(window_ms=bitrate_window_ms)
@@ -1876,12 +1885,21 @@ class PacketManager(ITrafficGeneratorInterface):
         if qci is None:
             qci = QCI.DEFAULT
 
+        key = (ue_id, int(qci))
+        generation = self._rng_generations.get(key, 0)
+        scope = params.get("rng_scope", "")
+        params["rng_scope"] = f"{scope}:PacketManager:QCI={int(qci)}:{generation}"
+
+        model = TrafficModelFactory.create_model(model_type, **params)
+
         # Добавляем bearer
         profile = self.ue_profiles[ue_id]
         _ = profile.add_bearer(
             model=model,
             qci=qci,
         )
+
+        self._rng_generations[key] = generation + 1
 
     def remove_bearer(self, ue_id: int, bearer_id: int):
         """Удалить bearer"""
