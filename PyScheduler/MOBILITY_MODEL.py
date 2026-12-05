@@ -48,7 +48,7 @@ from typing import Tuple, Optional
 import numpy as np
 from BS_MODULE import BaseStation
 from UE_MODULE import UserEquipment
-from RNG import RandomProvider, RandomGenerator
+from RNG import RandomProvider, StreamAllocator
 
 class MapBorders:
     """
@@ -116,7 +116,14 @@ class MobilityInterface:
     Класс-фабрика для моделей мобильности
     """
 
-    def __init__(self, ue: UserEquipment, rng: Optional[RandomProvider] = None, **kwargs):
+    def __init__(
+        self,
+        ue: UserEquipment,
+        rng: Optional[RandomProvider | StreamAllocator] = None,
+        *,
+        rng_scope: str = "",
+        **kwargs,
+    ):
         """
         Инициализация фабрики для моделей мобильности.
         Получает границы карты и назначает объект UserEquipment.
@@ -128,18 +135,26 @@ class MobilityInterface:
         """
         self.x_min, self.x_max, self.y_min, self.y_max = MapBorders().get_borders()
         self.ue = ue
-        self.rng: RandomProvider = rng if rng is not None else RandomGenerator()
-        self.stream_offset: int = int(self.ue.UE_ID)
+
+        if rng is None:
+            rng = StreamAllocator()
+
+        if isinstance(rng, StreamAllocator):
+            rng = rng.get_provider(
+                "MOBILITY",
+                f"{type(self).__name__}:{rng_scope}",
+                int(ue.UE_ID),
+            )
+
+        self.rng: RandomProvider = rng
 
         self.current_velocity = self.rng.uniform(
             min_val=self.ue.velocity_min,
             max_val=self.ue.velocity_max,
-            stream_offset=self.stream_offset,
         )
         self.current_direction = self.rng.uniform(
             min_val=0.0,
             max_val=2 * np.pi,
-            stream_offset=self.stream_offset,
         )
 
     @staticmethod
@@ -233,7 +248,7 @@ class RandomWalkModel(MobilityInterface):
     Устройство движется в случайном направлении в пределах заданных границ.
     """
 
-    def __init__(self, ue: UserEquipment, rng: Optional[RandomProvider] = None, **kwargs):
+    def __init__(self, ue: UserEquipment, rng: Optional[RandomProvider | StreamAllocator] = None, **kwargs):
         """
         Инициализация модели случайного блуждания.
 
@@ -280,9 +295,9 @@ class RandomWalkModel(MobilityInterface):
         if hit_x or hit_y:
             new_x, new_y = self._apply_boundary_reflection(new_x, new_y)
         else:
-            new_direction = self.rng.uniform(0, 2 * np.pi, stream_offset=self.stream_offset)
+            new_direction = self.rng.uniform(0, 2 * np.pi)
 
-        new_velocity = self.rng.uniform(velocity_min, velocity_max, stream_offset=self.stream_offset)
+        new_velocity = self.rng.uniform(velocity_min, velocity_max)
         new_position = (new_x, new_y)
 
         return new_position, new_velocity, new_direction
@@ -294,7 +309,7 @@ class RandomWaypointModel(MobilityInterface):
     Устройство движется к случайным пунктам назначения с паузами между движениями.
     """
 
-    def __init__(self, ue: UserEquipment, rng: Optional[RandomProvider] = None, **kwargs):
+    def __init__(self, ue: UserEquipment, rng: Optional[RandomProvider | StreamAllocator] = None, **kwargs):
         """
         Инициализация модели Random Waypoint.
 
@@ -330,10 +345,11 @@ class RandomWaypointModel(MobilityInterface):
             is_paused: Флаг, указывающий, находится ли устройство в режиме паузы
         """
         new_destination = (
-            self.rng.uniform(min_val=self.x_min, max_val=self.x_max, stream_offset=self.stream_offset),
-            self.rng.uniform(min_val=self.y_min,max_val=self.y_max,stream_offset=self.stream_offset))
+            self.rng.uniform(min_val=self.x_min, max_val=self.x_max),
+            self.rng.uniform(min_val=self.y_min, max_val=self.y_max),
+            )
 
-        new_velocity = self.rng.uniform(min_val=velocity_min, max_val=velocity_max, stream_offset=self.stream_offset)
+        new_velocity = self.rng.uniform(min_val=velocity_min, max_val=velocity_max,)
 
         delta_x = new_destination[0] - current_position[0]
         delta_y = new_destination[1] - current_position[1]
@@ -404,7 +420,7 @@ class RandomDirectionModel(MobilityInterface):
     делает паузу, а затем выбирает новое направление.
     """
 
-    def __init__(self, ue: UserEquipment, pause_time=5.0, rng: Optional[RandomProvider] = None, **kwargs):
+    def __init__(self, ue: UserEquipment, pause_time=5.0, rng: Optional[RandomProvider | StreamAllocator] = None, **kwargs):
         """
         Инициализация модели Random Waypoint.
 
@@ -448,10 +464,10 @@ class RandomDirectionModel(MobilityInterface):
             is_first_move: Обновленный флаг, указывающий, завершено ли первое движение.
         """
         if is_first_move:
-            new_direction = self.rng.uniform(min_val=0.0, max_val=2 * np.pi, stream_offset=self.stream_offset)
+            new_direction = self.rng.uniform(min_val=0.0, max_val=2 * np.pi)
             is_first_move = False
         else:
-            new_direction = self.rng.uniform(min_val=0.0, max_val=np.pi, stream_offset=self.stream_offset)
+            new_direction = self.rng.uniform(min_val=0.0, max_val=np.pi)
 
         new_destination = self._calculate_boundary_point(current_position, new_direction)
 
@@ -460,10 +476,10 @@ class RandomDirectionModel(MobilityInterface):
             self.x_min <= new_destination[0] <= self.x_max
             and self.y_min <= new_destination[1] <= self.y_max
         ):
-            new_direction = self.rng.uniform(min_val=0.0, max_val=2 * np.pi, stream_offset=self.stream_offset)
+            new_direction = self.rng.uniform(min_val=0.0, max_val=2 * np.pi)
             new_destination = self._calculate_boundary_point(current_position, new_direction)
 
-        new_velocity = self.rng.uniform(min_val=velocity_min, max_val=velocity_max, stream_offset=self.stream_offset)
+        new_velocity = self.rng.uniform(min_val=velocity_min, max_val=velocity_max)
 
         return new_destination, new_velocity, new_direction, False, is_first_move
 
@@ -559,7 +575,7 @@ class GaussMarkovModel(MobilityInterface):
     """
 
     def __init__(
-        self, ue: UserEquipment, alpha: float = 0.75, boundary_threshold: float = 5.0, rng: Optional[RandomProvider] = None, **kwargs
+        self, ue: UserEquipment, alpha: float = 0.75, boundary_threshold: float = 5.0, rng: Optional[RandomProvider | StreamAllocator] = None, **kwargs
     ):
         """
         Инициализация модели Gauss-Markov.
@@ -622,14 +638,14 @@ class GaussMarkovModel(MobilityInterface):
         elif y > self.y_max - self.boundary_threshold:
             mean_direction = np.deg2rad(270)
 
-        velocity_noise = self.rng.normal(mean=0.0, variance=1.0, stream_offset=self.stream_offset)
+        velocity_noise = self.rng.normal(mean=0.0, variance=1.0)
         new_velocity = max(0.0, (
                     self.alpha * current_velocity
                     + (1 - self.alpha) * mean_velocity
                     + np.sqrt(1 - self.alpha**2) * velocity_noise
                 ))
 
-        direction_noise = self.rng.normal(mean=0.0, variance=1.0, stream_offset=self.stream_offset)
+        direction_noise = self.rng.normal(mean=0.0, variance=1.0)
         new_direction = (
             self.alpha * current_direction
             + (1 - self.alpha) * mean_direction
@@ -663,7 +679,7 @@ class DiagonalWalkModel(MobilityInterface):
     станции (BS).
     """
 
-    def __init__(self, ue: UserEquipment, bs: BaseStation, pause_time: int, rng: Optional[RandomProvider] = None, **kwargs):
+    def __init__(self, ue: UserEquipment, bs: BaseStation, pause_time: int, rng: Optional[RandomProvider | StreamAllocator] = None, **kwargs):
         """
         Инициализация модели DiagonalWalk.
 
