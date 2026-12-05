@@ -28,14 +28,44 @@ import GLOBALS
 import numpy as np
 from BS_MODULE import BaseStation
 from typing import Optional
-from RNG import RandomProvider
+from RNG import RandomGenerator, RandomProvider, StreamAllocator
+
+class _ChannelRngStreams:
+    def __init__(
+        self,
+        source: RandomProvider | StreamAllocator,
+        scope: str,
+    ):
+        if isinstance(source, RandomGenerator):
+            scope = f"{scope}:BASE={source.base_stream_idx}"
+            source = StreamAllocator(
+                seed=source.seed,
+                run_idx=source.run_idx,
+                engine=source.engine,
+            )
+
+        self.source = source
+        self.scope = scope
+        self.providers: dict[tuple[int, str], RandomProvider] = {}
+
+    def get(self, ue_id: int, purpose: str) -> RandomProvider:
+        if not isinstance(self.source, StreamAllocator):
+            return self.source
+
+        key = (int(ue_id), purpose)
+        if key not in self.providers:
+            self.providers[key] = self.source.get_provider(
+                "CHANNEL", f"{self.scope}:{purpose}", key[0]
+            )
+
+        return self.providers[key]
 
 class ChannelInterface:
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
-        tdl_rng: Optional[RandomProvider] = None,
+        rng: RandomProvider | StreamAllocator,
+        tdl_rng: Optional[RandomProvider | StreamAllocator] = None,
     ):
         """Принимает источники случайных чисел для канала и TDL."""
         if rng is None:
@@ -44,6 +74,7 @@ class ChannelInterface:
         self.bs = bs
         self.rng = rng
         self.tdl_rng = tdl_rng if tdl_rng is not None else rng
+        
 
     @staticmethod
     def get_conditions():
@@ -274,7 +305,7 @@ class ChannelModel:
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         cond_update_period: float = 0.0,
         freq_fad_nlos_model: str = "TDL-A",
         freq_fad_los_model: str = "TDL-D",
@@ -313,6 +344,13 @@ class ChannelModel:
         self.rng = rng
         self.tdl_rng = tdl_rng if tdl_rng is not None else rng
 
+        bs_key = getattr(bs, "BS_ID", None)
+        if bs_key is None:
+            bs_key = (getattr(bs, "position", (0, 0)), bs.frequency_Hz)
+
+        self._rng_scope = f"{type(self).__name__}:BS={bs_key}"
+        self._rng_streams = _ChannelRngStreams(rng, self._rng_scope)
+
         self.cond_update_period = cond_update_period
         self.spatial_consistency = spatial_consistency
 
@@ -334,11 +372,15 @@ class ChannelModel:
         self.freq_fading = TDLModel(
             bs=bs,
             rng=self.tdl_rng,
+            rng_scope=self._rng_scope,
             nlos_model=freq_fad_nlos_model,
             los_model=freq_fad_los_model,
             delay_spread_profile=ds_profile,
             los_arrival_angle=los_arrival_angle,
         )
+
+    def _rng_for_ue(self, ue_id: int) -> RandomProvider:
+        return self._rng_streams.get(ue_id, "LARGE_SCALE")
 
     def _get_sigma_sf(
         self, channel_condition: str, d_2D: float = None, UE_height: float = None
@@ -494,7 +536,7 @@ class ChannelModel:
 
         if not_found or update:
             los_probability = self._calculate_los_probability(UE_height, d_2D)
-            u = self.rng.uniform(0.0, 1.0, stream_offset=UE_ID)
+            u = self._rng_for_ue(UE_ID).uniform(0.0, 1.0)
             channel_condition = "LOS" if u <= los_probability else "NLOS"
 
             ue_cond_info["cond"] = channel_condition
@@ -537,18 +579,16 @@ class ChannelModel:
             ue_sf_info = self.SHADOW_FADING_INFO[UE_ID]
 
         if not_found or new_condition:
-            shadow_fading = self.rng.normal(
+            shadow_fading = self._rng_for_ue(UE_ID).normal(
                 mean=0.0,
-                variance=sigma_SF**2,
-                stream_offset=UE_ID,
+                variance=sigma_SF**2,      
             )
         else:
             R = np.exp(-1 * displacement / correlation_dist)
 
-            z = self.rng.normal(
+            z = self._rng_for_ue(UE_ID).normal(
                 mean=0.0,
                 variance=sigma_SF**2,
-                stream_offset=UE_ID,
             )
 
             shadow_fading = R * ue_sf_info["SF_value"] + np.sqrt(1 - R * R) * z
@@ -560,7 +600,12 @@ class ChannelModel:
         return shadow_fading
 
     def _calculate_o2i_building_loss(
-        self, UE_ID: int, channel_condition: str, model_type: str, d_2D_in: float, fc_GHz: float
+        self, 
+        UE_ID: int, 
+        channel_condition: str, 
+        model_type: str, 
+        d_2D_in: float, 
+        fc_GHz: float
     ) -> float:
         """
         Расчёт значения потерь при проникновении сигнала внутрь здания.
@@ -606,10 +651,9 @@ class ChannelModel:
                 sigma_p = 6.5
 
             PL_in = 0.5 * d_2D_in
-            random_loss = self.rng.normal(
+            random_loss = self._rng_for_ue(UE_ID).normal(
                 mean=0.0,
-                variance=sigma_p**2,
-                stream_offset=UE_ID,
+                variance=sigma_p**2,      
             )
             o2i_loss = PL_tw + PL_in + random_loss
 
@@ -643,10 +687,9 @@ class ChannelModel:
             ue_o2i_info = self.O2I_INFO[UE_ID]
 
         if not_found:
-            o2i_loss = self.rng.normal(
+            o2i_loss = self._rng_for_ue(UE_ID).normal(
                 mean=9.0,
                 variance=25.0,
-                stream_offset=UE_ID,
             )
         else:
             o2i_loss = ue_o2i_info["o2i_loss"]
@@ -883,10 +926,9 @@ class ChannelModel:
         )
 
         if state.last_sf_position is None:
-            state.last_shadow_fading = self.rng.normal(
+            state.last_shadow_fading = self._rng_for_ue(UE_ID).normal(
                 mean=0.0,
                 variance=sigma_sf**2,
-                stream_offset=UE_ID
             )
             state.last_sf_position = current_position.copy()
             return state.last_shadow_fading
@@ -898,10 +940,9 @@ class ChannelModel:
 
         R = np.exp(-delta_d / correlation_distance)
 
-        innovation = self.rng.normal(
+        innovation = self._rng_for_ue(UE_ID).normal(
             mean=0.0,
             variance=sigma_sf**2,
-            stream_offset=UE_ID,
         )
 
         new_sf = R * state.last_shadow_fading + np.sqrt(1 - R**2) * innovation
@@ -1023,13 +1064,13 @@ class ChannelModel:
 
         state_correlation = np.exp(-delta_d / self.los_correlation_length)
 
-        if self.rng.uniform(
-            0.0, 1.0, stream_offset=UE_ID
+        if self._rng_for_ue(UE_ID).uniform(
+            0.0, 1.0
         ) < state_correlation:
             current_los_state = state.last_los_state
         else:
-            current_los_state = self.rng.uniform(
-                0.0, 1.0, stream_offset=UE_ID
+            current_los_state = self._rng_for_ue(UE_ID).uniform(
+                0.0, 1.0
             ) <= base_los_prob
 
         state.last_los_state = current_los_state
@@ -1047,9 +1088,8 @@ class ChannelModel:
         """
         Расчёт O2I потерь для зданий (SC режим).
         
-        Случайная составляющая формируется через переданный RNG
-        с подпотоком stream_offset=UE_ID. Полученные потери
-        сохраняются в состоянии канала.
+        Случайная составляющая формируется через переданный RNG.
+        Полученные потери сохраняются в состоянии канала.
 
         Args:
             model_type (str): Тип модели проникновения:
@@ -1083,10 +1123,9 @@ class ChannelModel:
 
             PL_in = 0.5 * d_2D_in
 
-            random_loss = self.rng.normal(
+            random_loss = self._rng_for_ue(UE_ID).normal(
                 mean=0.0,
                 variance=sigma_p**2,
-                stream_offset=UE_ID,
             )
             state.o2i_building_loss = PL_tw + PL_in + random_loss
 
@@ -1112,10 +1151,9 @@ class ChannelModel:
         state = self._get_channel_state(UE_ID)
         
         if state.o2i_car_loss is None:
-            state.o2i_car_loss = self.rng.normal(
+            state.o2i_car_loss = self._rng_for_ue(UE_ID).normal(
                 mean=9.0,
                 variance=25.0,
-                stream_offset=UE_ID,
             )
 
         return state.o2i_car_loss
@@ -1186,7 +1224,7 @@ class RMaModel(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         W: float = 20.0,
         h: float = 5.0,
         cond_update_period: float = 0.0,
@@ -1420,7 +1458,7 @@ class UMaModel(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         cond_update_period: float = 0.0,
         o2i_model: str = "low",
         freq_fad_nlos_model: str = "TDL-A",
@@ -1506,8 +1544,8 @@ class UMaModel(ChannelModel):
 
         h_E_probability = 1 / (1 + C)
 
-        if self.rng.uniform(
-            0.0, 1.0, stream_offset=UE_ID
+        if self._rng_for_ue(UE_ID).uniform(
+            0.0, 1.0,
         )  <= h_E_probability:
             h_E = 1
 
@@ -1518,10 +1556,9 @@ class UMaModel(ChannelModel):
             if not h_Es:
                 h_Es = [12]
 
-            idx = self.rng.get_integer(
+            idx = self._rng_for_ue(UE_ID).get_integer(
                 0,
                 len(h_Es) - 1,
-                stream_offset=UE_ID,
             )
             h_E = h_Es[idx]
 
@@ -1657,7 +1694,7 @@ class UMiModel(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         cond_update_period: float = 0.0,
         o2i_model: str = "low",
         freq_fad_nlos_model: str = "TDL-A",
@@ -1858,11 +1895,12 @@ class TDLModel:
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         nlos_model: str = "TDL-A",
         los_model: str = "TDL-D",
         delay_spread_profile: str = "normal",
         los_arrival_angle: float = np.pi / 4,
+        rng_scope: str = "TDL",
     ):
         """
         Инициализация модели TDL.
@@ -1896,6 +1934,7 @@ class TDLModel:
 
         self.bs = bs
         self.rng = rng
+        self._rng_streams = _ChannelRngStreams(rng, rng_scope)
         
         self.delay_spread_profile = delay_spread_profile
         self.los_arrival_angle = los_arrival_angle
@@ -2054,6 +2093,9 @@ class TDLModel:
             np.ndarray: Частотная характеристика канала.
 
         """
+
+        rng = self._rng_streams.get(UE_ID, "TDL")
+
         if UE_ID not in self.ues_info or self.ues_info[UE_ID]["cond"] != channel_cond:
             if channel_cond == "NLOS":
                 powers_lin = 10 ** (self.nlos_power_dB / 10.0)
@@ -2079,10 +2121,9 @@ class TDLModel:
                 theta = np.array(
                     [
                         [
-                            self.rng.uniform(
+                            rng.uniform(
                                 -delta_theta,
                                 delta_theta,
-                                stream_offset=UE_ID,
                             )
                             for _ in range(self.NUM_SINUSOIDS)
                         ]
@@ -2094,10 +2135,9 @@ class TDLModel:
                 phi = np.array(
                     [
                         [
-                            self.rng.uniform(
+                            rng.uniform(
                                 -np.pi,
                                 np.pi,
-                                stream_offset=UE_ID,
                             )
                             for _ in range(self.NUM_SINUSOIDS)
                         ]
@@ -2138,10 +2178,9 @@ class TDLModel:
             nlos_weight = np.sqrt(1.0 / (K_factor_lin + 1.0))
 
             if "phi_los" not in self.ues_info[UE_ID]:
-                phi_los = self.rng.uniform(
+                phi_los = rng.uniform(
                     -np.pi,
                     np.pi,
-                    stream_offset=UE_ID,
                 )
                 self.ues_info[UE_ID]["phi_los"] = phi_los
             else:
@@ -2205,7 +2244,7 @@ class RMaModel_SC(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         W: float = 20.0,
         h: float = 5.0,
         cond_update_period: float = 0.0,
@@ -2584,7 +2623,7 @@ class UMaModel_SC(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         cond_update_period: float = 0.0,
         o2i_model: str = "low",
         spatial_consistency: bool = True,
@@ -2686,8 +2725,8 @@ class UMaModel_SC(ChannelModel):
 
         h_E_probability = 1 / (1 + C)
 
-        if self.rng.uniform(
-            0.0, 1.0, stream_offset=UE_ID
+        if self._rng_for_ue(UE_ID).uniform(
+            0.0, 1.0,
         ) <= h_E_probability:
             h_E = 1
 
@@ -2698,10 +2737,9 @@ class UMaModel_SC(ChannelModel):
             if not h_Es:
                 h_Es = [12]
 
-            idx = self.rng.get_integer(
+            idx = self._rng_for_ue(UE_ID).get_integer(
                 0,
                 len(h_Es) - 1,
-                stream_offset=UE_ID,
             )
             h_E = h_Es[idx]
 
@@ -2972,7 +3010,7 @@ class UMiModel_SC(ChannelModel):
     def __init__(
         self,
         bs: BaseStation,
-        rng: RandomProvider,
+        rng: RandomProvider | StreamAllocator,
         cond_update_period: float = 0.0,
         o2i_model: str = "low",
         spatial_consistency: bool = True,
