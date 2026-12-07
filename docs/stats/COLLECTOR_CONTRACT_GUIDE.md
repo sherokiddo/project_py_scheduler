@@ -1,9 +1,40 @@
 # Универсальный контракт сбора статистики (Stats Collector Contract)
-## Руководство для разработчиков модулей симулятора LTE
+## Руководство для разработчиков модулей симулятора LTE и архитектурный регламент
 
-> **Цель документа:** Служить техническим регламентом для владельцев модулей (`CHANNEL_MODEL`, `MOBILITY_MODEL`, `BS_MODULE`, `TRAFFIC_MODEL`, `HARQ` и др.) по интеграции телеметрии в `StatsManager`.
-> 
-> **Ключевой принцип:** **Open-Closed Principle (OCP)**. Ядро `StatsManager` закрыто для модификаций — чтобы собирать метрики нового модуля, **не требуется менять ни строчки** в `STATS_MANAGER.py`. Каждый владелец модуля пишет контракт коллектора внутри своей зоны ответственности и регистрирует его в менеджере.
+> **Цель документа:** Служить техническим регламентом для владельцев модулей (`CHANNEL_MODEL`, `MOBILITY_MODEL`, `BS_MODULE`, `TRAFFIC_MODEL`, `SCHEDULER`, `HARQ` и др.) по интеграции телеметрии в `StatsManager`, а также зафиксировать границы между этапами декомпозиции **E0 (Extraction)** и **E1 (Module-Owned Collectors)**.
+>
+> **Ключевой принцип:** **Open-Closed Principle (OCP)**. Ядро `StatsManager` и `SimulationManager` закрыто для модификаций — чтобы собирать метрики нового модуля, **не требуется менять ни строчки** в `STATS_MANAGER.py` или `SIMULATION_MANAGER.py`. Каждый владелец модуля пишет контракт коллектора внутри своей зоны ответственности и регистрирует его в менеджере.
+
+---
+
+## 0. Дорожная карта декомпозиции: Этап E0 vs Этап E1
+
+| Аспект | Этап E0: Extraction (Текущий PR) | Этап E1: Universal Registry (Целевая схема) |
+| :--- | :--- | :--- |
+| **Физическое расположение** | Логика сбора вынесена из `SIMULATION_MANAGER.py` в отдельный `STATS_MANAGER.py`. | Логика специфичного сбора вынесена **внутрь каждого доменного модуля**. |
+| **Связанность со Scheduler** | `StatsManager` временно опрашивает `scheduler` через `LegacySchedulerCollector`, `LegacyAmcCollector`, `LegacyPdcchCollector` (`ISchedulerStatsProvider`, `IAmcStatsProvider`, `IPdcchStatsProvider`). | `StatsManager` **ничего не знает** о структуре `Scheduler`, `amc`, `pdcch`. Модули сами регистрируют свои `IStatsCollector`. |
+| **Зависимости сетки/буферов** | Legacy fallback `scheduler.lte_grid.bs.buffer_manager` помечен как `@deprecated` (`DeprecationWarning`). | `buffer_provider` передается **только явно** или инкапсулируется в коллекторе буфера. |
+| **Progress UI** | Прямое чтение `scheduler.get_stats()` / `scheduler.amc.get_stats()` в `SIMULATION_MANAGER.py` оставлено как временный второй канал (зафиксирован в `# TECH DEBT (Stage E1)`). | Progress UI читает агрегированные показатели только через шину `StatsManager`. |
+| **Инверсия управления (IoC)** | `SimulationManager` больше не создает `RES_GRID`, `Scheduler`, `StatsManager` (строго требует готовые объекты через сеттеры). | Внешний сценарий / `Simulation_Runner` инжектирует готовые объекты и доменные коллекторы. |
+
+### Зафиксированные намеренные изменения поведения (Semantic Changes)
+
+Вынос `StatsManager` сопровождается следующими осознанными и задокументированными изменениями:
+1. **Расчетные метрики приоритетов (`sch_priority_min`, `sch_priority_max`, `sch_priority_std`):**
+   * *Было:* рассчитывались на каждом TTI при любом запуске.
+   * *Стало:* вычисляются только на уровне `MetricLevel.ADVANCED` и выше (из `sch_priority_list`). На уровне `BASIC` не тратят ресурсы CPU при длительных прогонах.
+2. **Сериализация CSV для русской локали (`locale="ru"`):**
+   * Разделитель колонок — `;` (точка с запятой), дробные числа сериализуются с запятой (`,` вместо `.`).
+   * Вложенные `dict`/`list` сериализуются в JSON (`json.dumps(..., ensure_ascii=False)`).
+3. **Валидация конфигурации (`StatisticsConfig` / `StatsManagerConfig`):**
+   * `collect_interval` должен быть $\ge 1$; `history_max_len` (если задан) — $> 0$.
+   * `export_format` и `export_detailed_format` принимают только `"csv"` или `"json"` (иначе `ValueError`).
+   * Устаревшие boolean-флаги `export_csv`, `export_json`, `export_detailed_csv`, `export_detailed_json` удалены.
+4. **Неизменяемость снимков (`deepcopy`):**
+   * Снимки `history`, `detailed_history` и `qos_history` сохраняются через `deepcopy`, поэтому мутации внутренних структур планировщика/буферов на шаге $t+1$ не портят историю за шаг $t$.
+5. **Изоляция QoS-телеметрии и фильтрация `MetricLevel.NONE`:**
+   * Многомерные метрики QoS (`per-UE-per-QCI`) вынесены в `LegacyQosCollector` (`collect_custom_records()`) и экспортируются в `{file_prefix}_qos.csv` (передача данных в битах `bits_transmitted`).
+   * Коллекторы с уровнем `MetricLevel.NONE` полностью пропускаются без опроса и не добавляют нулевые колонки в CSV.
 
 ---
 

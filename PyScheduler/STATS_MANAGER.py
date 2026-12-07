@@ -220,7 +220,7 @@ class LevelsConfig:
     scheduler: MetricLevel = MetricLevel.BASIC
     amc: MetricLevel = MetricLevel.BASIC
     pdcch: MetricLevel = MetricLevel.NONE
-    qos: MetricLevel = MetricLevel.BASIC
+    qos: MetricLevel = MetricLevel.NONE
     buffer: MetricLevel = MetricLevel.BASIC
     channel: Optional[MetricLevel] = None
     mobility: Optional[MetricLevel] = None
@@ -261,10 +261,6 @@ class StatisticsConfig:
     collect_interval: int = 1
     file_prefix: str = "lte_stats"
     output_dir: str = "."
-    export_csv: bool = True
-    export_json: bool = False
-    export_detailed_csv: bool = True
-    export_detailed_json: bool = False
     export_format: str = "csv"
     export_detailed_format: str = "csv"
     history_max_len: Optional[int] = None
@@ -276,6 +272,17 @@ class StatisticsConfig:
             raise ValueError(f"collect_interval must be >= 1, got {self.collect_interval}")
         if self.history_max_len is not None and self.history_max_len <= 0:
             raise ValueError(f"history_max_len must be > 0, got {self.history_max_len}")
+        if not isinstance(self.export_format, str) or self.export_format.strip().lower() not in ("csv", "json"):
+            raise ValueError(f"export_format must be 'csv' or 'json', got {self.export_format!r}")
+        self.export_format = self.export_format.strip().lower()
+        if (
+            not isinstance(self.export_detailed_format, str)
+            or self.export_detailed_format.strip().lower() not in ("csv", "json")
+        ):
+            raise ValueError(
+                f"export_detailed_format must be 'csv' or 'json', got {self.export_detailed_format!r}"
+            )
+        self.export_detailed_format = self.export_detailed_format.strip().lower()
 
 
 @dataclass
@@ -286,10 +293,6 @@ class StatsManagerConfig:
     collect_interval: int = 1
     file_prefix: str = "lte_stats"
     output_dir: str = "."
-    export_csv: bool = True
-    export_json: bool = False
-    export_detailed_csv: bool = True
-    export_detailed_json: bool = False
     export_format: str = "csv"
     export_detailed_format: str = "csv"
     history_max_len: Optional[int] = None
@@ -322,10 +325,6 @@ class StatsManagerConfig:
             collect_interval=self.collect_interval,
             file_prefix=self.file_prefix,
             output_dir=self.output_dir,
-            export_csv=self.export_csv,
-            export_json=self.export_json,
-            export_detailed_csv=self.export_detailed_csv,
-            export_detailed_json=self.export_detailed_json,
             export_format=self.export_format,
             export_detailed_format=self.export_detailed_format,
             history_max_len=self.history_max_len,
@@ -557,7 +556,7 @@ class LegacySchedulerCollector(BaseStatsCollector):
                 raw_snap = self.scheduler.get_stats()
                 if isinstance(raw_snap, Mapping):
                     snap = dict(raw_snap)
-                    if "detailed" in snap and isinstance(snap["detailed"], Mapping):
+                    if "detailed" in snap and isinstance(snap["detailed"], Mapping) and snap["detailed"]:
                         for ue_id, u_info in snap["detailed"].items():
                             detailed[ue_id] = {
                                 "rb_allocated": u_info.get("rb_allocated", 0),
@@ -828,7 +827,7 @@ class LegacyAmcCollector(BaseStatsCollector):
             try:
                 snap = amc.get_stats()
                 if isinstance(snap, Mapping):
-                    if "detailed" in snap and isinstance(snap["detailed"], Mapping):
+                    if "detailed" in snap and isinstance(snap["detailed"], Mapping) and snap["detailed"]:
                         for ue_id, u in snap["detailed"].items():
                             detailed[ue_id] = {
                                 "cqi": u.get("cqi", 0),
@@ -836,7 +835,7 @@ class LegacyAmcCollector(BaseStatsCollector):
                                 "modulation_order": u.get("modulation_order", 0),
                                 "code_rate": u.get("code_rate", 0.0),
                             }
-                        return detailed if detailed else None
+                        return detailed
 
                     ue_throughputs = snap.get("dl_ue_throughputs", {}) or {}
                     ue_cqi = snap.get("ue_cqi", {}) or {}
@@ -859,7 +858,8 @@ class LegacyAmcCollector(BaseStatsCollector):
                             "rb_allocated": ue_rb.get(ue_id, 0),
                             "throughput_bps": ue_throughputs.get(ue_id, 0),
                         }
-                    return detailed if detailed else None
+                    if detailed:
+                        return detailed
             except Exception:
                 pass
 
@@ -1711,12 +1711,17 @@ class StatsManager:
 
                     for qci in qci_keys:
                         tx_bytes = bytes_transmitted.get(qci, 0)
+                        tx_bits = (
+                            GLOBALS.bytes_to_bits(tx_bytes)
+                            if hasattr(GLOBALS, "bytes_to_bits")
+                            else int(tx_bytes) * 8
+                        )
                         rows.append({
                             "tti": tti,
                             "ue_id": ue_id,
                             "qci": qci,
                             "buffer_size": buffer_size.get(qci, 0),
-                            "bits_transmitted": GLOBALS.bytes_to_bits(tx_bytes),
+                            "bits_transmitted": tx_bits,
                             "packets_transmitted": packets_transmitted.get(qci, 0),
                             "late_packets_transmitted": late_packets_transmitted.get(qci, 0),
                             "packets_added": packets_added.get(qci, 0),
