@@ -46,6 +46,7 @@ from typing import Tuple, Optional
 import numpy as np
 from BS_MODULE import BaseStation
 from UE_MODULE import UserEquipment
+import GLOBALS
 from RNG import RandomGenerator, RandomProvider, StreamAllocator
 
 class MapBorders:
