@@ -30,10 +30,10 @@
 # - Класс AMC вынесен из SCHEDULER.py; прежний импорт через Scheduler сохранён.
 # - Планировщики обращаются к расчёту ёмкости через интерфейс AmcView
 #   и адаптер LegacyAmcView, определённые в SCHEDULER.py.
-# - GET_BITS_PER_RB учитывает управляющие символы и число антенных портов.
+# - GET_BITS_PER_RB проверяет CQI 1..15 и учитывает управляющие символы и антенные порты.
 # - Явный AmcConfig имеет приоритет; без него используется текущий PCFICH
 #   планировщика либо значение 2 при работе без планировщика.
-# - get_stats сохраняет сбор статистики из состояния планировщика.
+# - get_stats учитывает сохранённую ёмкость назначения, включая расчёт по SB-CQI.
 # - Выбор MCS и табличный расчёт TBS разделены; TransportBlock использует
 #   get_tbs_bits без дублирования таблиц и проверок входных параметров.
 #
@@ -64,6 +64,11 @@ SPECTRAL_EFFICIENCY_FOR_MCS = [
     2.41, 2.57, 2.73, 3.03, 3.32, 3.61, 3.9, 4.21,
     4.52, 4.82, 5.12, 5.33, 5.55, 0, 0, 0,
 ]
+
+def is_valid_cqi(cqi: object) -> bool:
+    """Проверить, что CQI — целое число (не bool) в диапазоне 1..15."""
+    return isinstance(cqi, int) and not isinstance(cqi, bool) and 1 <= cqi <= 15
+
 
 def get_tbs_bits(mcs: int, rb: int) -> int:
     """
@@ -211,7 +216,7 @@ class AdaptiveModulationAndCoding:
         """
         Рассчитать количество бит на ресурсный блок (RB) для заданного CQI.
         """
-        if cqi not in self.CQI_TO_MCS:
+        if not is_valid_cqi(cqi):
             raise ValueError(f"Invalid CQI {cqi}. Must be 1-15.")
 
         # Explicit config wins; otherwise preserve live legacy PDCCH reading.
@@ -244,7 +249,8 @@ class AdaptiveModulationAndCoding:
                 "ue_throughputs": Dict         # UEID -> throughput (bps)
             }
         """
-        if not self.scheduler or not hasattr(self.scheduler, '_last_users'):
+        users = getattr(self.scheduler, '_last_users', None)
+        if users is None:
             return {
                 "dl_capacity_bits_sum_tti": 0,
                 "dl_transmitted_bits_sum_tti": 0,
@@ -259,8 +265,8 @@ class AdaptiveModulationAndCoding:
                 "ue_rb_allocated": {},
             }
 
-        users = self.scheduler._last_users
         allocation = self.scheduler._last_allocation
+        cap_map = getattr(self.scheduler, '_last_ue_capacity_bits', {})
 
         total_throughput_bps    = 0.0
         total_capacity_bits     = 0
@@ -280,7 +286,7 @@ class AdaptiveModulationAndCoding:
             ue = user.get('ue')
             ue_id = user.get('UE_ID')
 
-            if not ue or not ue_id:
+            if ue is None or ue_id is None:
                 continue
 
             if ue_id in self.scheduler.cqi_map:
@@ -304,11 +310,11 @@ class AdaptiveModulationAndCoding:
             allocated_rbs = len(allocation.get(ue_id, []))
             ue_rb_allocated[ue_id] = allocated_rbs
             
-            if allocated_rbs > 0 and 1 <= cqi <= 15:
-                bits_per_rb     = self.GET_BITS_PER_RB(cqi)
-                capacity_bits   = bits_per_rb * allocated_rbs
-                
-                total_capacity_bits += capacity_bits
+            if allocated_rbs > 0:
+                if ue_id in cap_map:
+                    total_capacity_bits += cap_map[ue_id]
+                elif is_valid_cqi(cqi):
+                    total_capacity_bits += self.GET_BITS_PER_RB(cqi) * allocated_rbs
 
             transmitted_bits        = int(ue.last_transmitted_bits)
             total_transmitted_bits += transmitted_bits

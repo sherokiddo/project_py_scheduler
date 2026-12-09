@@ -7,8 +7,8 @@
 # пользовательскими устройствами (UE) в сети LTE. Реализует алгоритмы
 # планирования Round Robin, Best CQI и Proportional Fair с поддержкой PDCCH.
 #
-# Версия: 2.0.0
-# Дата последнего изменения: 2025-10-26
+# Версия: 2.1.2
+# Дата последнего изменения: 2026-12-05
 # Версия Python Kernel: 3.12.9
 # Автор: Брагин Кирилл, Норицин Иван
 #
@@ -107,15 +107,22 @@
 # - M1: Protocol-контракты и Legacy*View-адаптеры в конце файла.
 # - M1a: оценка PDSCH вынесена в стратегии ResourcePrefilter (DefaultPrefilter /
 #   PassThroughPrefilter); каждый алгоритм задаёт стратегию явно в __init__.
+# - M2a/M2b: смещения ротации RR и FD_FGS вынесены в SchedulerState
+#   (владелец — SchedulerInterface; свойства rr_*_offset сохранены).
+#
+# Изменения 2.1.2:
+# - CQI валидируется единообразно; невалидный отчёт не оставляет устаревший CQI.
+# - DefaultPrefilter не отсекает UE, пока оценка оставляет незанятый RB.
+# - Для пустой истории QoS сохранён прежний ненулевой знаменатель метрик.
 #------------------------------------------------------------------------------
 """
 
 import GLOBALS
-from AMC import AdaptiveModulationAndCoding
+from AMC import AdaptiveModulationAndCoding, is_valid_cqi as _is_valid_cqi
 from TRANSPORT_BLOCK import TransportBlock
 import time
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from BS_MODULE import BaseStation
 from TRAFFIC_MODEL import QCI
 from typing import Any, Dict, List, Optional, Protocol
@@ -193,6 +200,16 @@ class SchedulingGrant:
 #==============================================================================
 #                              РАЗДЕЛ DATACLASS
 #==============================================================================
+
+
+def _resolve_rbg_cqi(sb_cqi_list: Any, rbg_idx: int, wb_cqi: int) -> int:
+    """Вернуть валидный SB CQI (1..15) для RBG либо fallback на WB CQI (иначе 0)."""
+    if isinstance(sb_cqi_list, list) and rbg_idx < len(sb_cqi_list):
+        sb_val = sb_cqi_list[rbg_idx]
+        if _is_valid_cqi(sb_val):
+            return sb_val
+    return wb_cqi if _is_valid_cqi(wb_cqi) else 0
+
 
 @dataclass(slots=True)
 class CQIMap:
@@ -304,6 +321,17 @@ class SchedulerInterface:
 
     @amc.setter
     def amc(self, value: AdaptiveModulationAndCoding) -> None:
+        """Привязать AMC к этому Scheduler и обновить обе ссылки на адаптер.
+
+        AMC можно создать автономно. При установке он получает источник
+        статистики, а явно переданный AmcConfig сохраняет приоритет.
+        Экземпляр, уже принадлежащий другому Scheduler, отклоняется.
+        """
+        # Подмены с собственным контрактом статистики по-прежнему допустимы.
+        if issubclass(type(value), AdaptiveModulationAndCoding):
+            if value.scheduler is not None and value.scheduler is not self:
+                raise ValueError("AMC is already bound to another scheduler")
+            value.scheduler = self
         self._amc = value
         self._amc_view = LegacyAmcView(value)
         self.amc_view = self._amc_view
@@ -348,6 +376,7 @@ class SchedulerInterface:
         self._last_pdcch_blocked_count = 0
 
         self.last_ue_transmitted_bits = {}
+        self._last_ue_capacity_bits: Dict[int, int] = {}
 
         self.cqi_map: Dict[int, CQIMap] = {}
         self.wb_cqi_upd_interval = 1
@@ -356,9 +385,9 @@ class SchedulerInterface:
         self.verbose = verbose
 
         self.harq_manager = None  # Заготовка для HARQ
+        self.state = SchedulerState()
         self._cqi_view = LegacyCqiView(self)
         self._grid_view = LegacyGridView(self.lte_grid)
-        self._amc_view = LegacyAmcView(self.amc)
         # Стратегию prefilter каждый алгоритм задаёт явно в своём __init__
         # (DefaultPrefilter или PassThroughPrefilter): неявного значения по умолчанию нет,
         # чтобы новый планировщик не унаследовал 95%-фильтрацию случайно.
@@ -384,6 +413,7 @@ class SchedulerInterface:
         """
         t_sch_start = time.perf_counter()
         self._last_tti = tti
+        users = [dict(user) for user in users]
 
         # ЭТАП 0: Preparation and CQI Map Check
         if tti % self.wb_cqi_upd_interval == 0:
@@ -434,10 +464,16 @@ class SchedulerInterface:
         ues_with_pdcch = self._allocate_pdcch(priority_list_filtered)
         self._last_pdcch_blocked_count = len(priority_list_filtered) - len(ues_with_pdcch)
         if not ues_with_pdcch:
-            return self._empty_result()
+            self._on_pdcch_blocked_all(len(windowed_ues))
+            return self._empty_result(preserve_pdcch_blocked=True)
 
         # ЭТАП 6: PDSCH allocation
+        self._last_ue_capacity_bits = {}
         allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
+        for user in ues_with_pdcch:
+            if not allocation.get(user['UE_ID']):
+                self.pdcch_manager.release_cce(user['UE_ID'])
+                user['allocated_cce'] = 0
 
         # ЭТАП 7: Buffer processing
         self._process_buffers(tti, users, allocation)
@@ -528,7 +564,8 @@ class SchedulerInterface:
     def _refresh_cqi(self, tti: int, users: List[Dict]) -> None:
         """
         Обновление CQI map.
-        Обновляет wideband CQI всегда, subband CQI только если enable_fd=True.
+        Обновляет wideband CQI и SB CQI из ``user['sbb_cqi']``; пустой отчёт
+        очищает прежнюю SB-карту.
         Для новых UE создаёт CQIMap entry, для существующих - mutation.
         Вызывается в начале schedule() для синхронизации CQI data.
 
@@ -538,8 +575,8 @@ class SchedulerInterface:
 
         Примечание:
             - WB CQI: берётся из user['cqi'] (индекс 1-15)
-            - SB CQI: берётся из user['ue'].cqi_subband (List[int])
-            - Invalid CQI (вне [1-15]) игнорируются
+            - SB CQI: берётся из user['sbb_cqi'] (List[int])
+            - Невалидный CQI (вне [1-15]) сбрасывает существующую запись UE в 0
         """
         for user in users:
             ueid = user.get('UE_ID')
@@ -548,7 +585,7 @@ class SchedulerInterface:
 
             cqi = user.get('cqi', 0)
 
-            if 1 <= cqi <= 15:
+            if _is_valid_cqi(cqi):
                 if ueid not in self.cqi_map:
                     self.cqi_map[ueid] = CQIMap(
                         wb_cqi=cqi,
@@ -561,21 +598,19 @@ class SchedulerInterface:
                 else:
                     self.cqi_map[ueid].wb_cqi = cqi
                     self.cqi_map[ueid].last_wb_update = tti
-                    # if self.verbose:
-                    #     print(f"[CQI_MAP TTI {tti}] UE {ueid}: Updated WB CQI={cqi}")
 
-            # === Subband CQI update (только если FD enabled) ===
-            # TODO: Заменить на реальную проверку FD flag когда будет реализовано
-            # Сейчас проверяем наличие ue.cqi_subband как индикатор FD
-            sb_cqi_list = user.get('sbb_cqi')
-
-            if sb_cqi_list and isinstance(sb_cqi_list, list) and len(sb_cqi_list) > 0:
-                if ueid in self.cqi_map:
-                    self.cqi_map[ueid].sb_cqi = sb_cqi_list.copy()
+                sb_cqi_list = user.get('sbb_cqi')
+                if isinstance(sb_cqi_list, list) and sb_cqi_list:
+                    self.cqi_map[ueid].sb_cqi = [
+                        val if _is_valid_cqi(val) else 0 for val in sb_cqi_list
+                    ]
                     self.cqi_map[ueid].last_sb_update = tti
-                    # if self.verbose:
-                    #     print(f"[CQI_MAP TTI {tti}] UE {ueid}: Updated SB CQI "
-                    #           f"({len(sb_cqi_list)} RBG)")
+                else:
+                    self.cqi_map[ueid].sb_cqi = []
+            elif ueid in self.cqi_map:
+                self.cqi_map[ueid].wb_cqi = 0
+                self.cqi_map[ueid].last_wb_update = tti
+                self.cqi_map[ueid].sb_cqi = []
 
         if self.verbose and self.cqi_map:
             print(f"[CQI_MAP TTI {tti}] Active entries: {len(self.cqi_map)} UE")
@@ -613,7 +648,7 @@ class SchedulerInterface:
             user_cqi = self._get_wb_cqi(ue_id)
 
             # CHECK 3: Buffer size > 0 и Valid CQI (1-15)
-            if buffer_size > 0 and 1 <= user_cqi <= 15:
+            if buffer_size > 0 and _is_valid_cqi(user_cqi):
                 user['bs_buffer_size'] = buffer_size
                 eligible.append(user)
 
@@ -776,14 +811,19 @@ class SchedulerInterface:
         ues_with_pdcch = []
 
         for user in priority_list:
-            ue_id   = user['UE_ID']
-            cqi     = self._get_wb_cqi(ue_id)
+            ue_id = user['UE_ID']
+            cqi = self._get_wb_cqi(ue_id)
+            if not _is_valid_cqi(cqi):
+                user['allocated_cce'] = 0
+                continue
 
             required_cce = self.pdcch_manager.get_aggregation_level(cqi)
 
             if self.pdcch_manager.allocate_cce(ue_id, required_cce):
                 user['allocated_cce'] = required_cce
                 ues_with_pdcch.append(user)
+            else:
+                user['allocated_cce'] = 0
 
         # verbose
         if self.verbose:
@@ -851,6 +891,8 @@ class SchedulerInterface:
             # Несправедливая стратегия, т.к. LC с малым количеством данных получает такой же
             # объём транспортного блока, что и LC с большим количеством данных.
             active_lcs = sum(1 for status in buffer_status_list if status.buffer_size > 0)
+            if active_lcs == 0:
+                return []
             num_bytes_per_lc = tb_size // active_lcs
 
             grants = []
@@ -914,14 +956,12 @@ class SchedulerInterface:
                 continue
 
             cqi = self._get_wb_cqi(ueid)
-            bits_per_rb = self.amc_view.bits_per_rb(cqi)
+            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
 
             # @IvanNoritsin: Тут по хорошему должен расчитываться размер транспортного
             # блока (на основе allocated_rbs и MCS), но пока что у нас этого нет
-            max_bits  = allocated_rbs * bits_per_rb
+            max_bits = self._last_ue_capacity_bits.get(ueid, allocated_rbs * bits_per_rb)
             max_bytes = max_bits // GLOBALS.BITS_PER_BYTE
-            #ВНИМАНИЕ! Временный костыль.
-            remainder_bits = max_bits % GLOBALS.BITS_PER_BYTE
 
             if max_bytes <= 0:
                 ue.UPD_DL_THROUGHPUT_BPS(0, time_interval_ms)
@@ -963,7 +1003,7 @@ class SchedulerInterface:
 
                 qci_tput_tracker.update_all_qcis(ueid, bytes_per_qci)
 
-            transmitted_bits = GLOBALS.bytes_to_bits(total_bytes) + remainder_bits
+            transmitted_bits = GLOBALS.bytes_to_bits(total_bytes)
             self.last_ue_transmitted_bits[ueid] = transmitted_bits
             ue.UPD_DL_THROUGHPUT_BPS(transmitted_bits, time_interval_ms)
 
@@ -1023,7 +1063,10 @@ class SchedulerInterface:
     #TODO: метод будет преобразован или полностью убран,
     # когда в планировщиках останется только формирование bitmap
 
-    def _empty_result(self) -> Dict:
+    def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
+        """Хук обработки полного отказа PDCCH для всех UE в TTI."""
+
+    def _empty_result(self, preserve_pdcch_blocked: bool = False) -> Dict:
         """
         Вдруг пустой результат?
 
@@ -1039,10 +1082,20 @@ class SchedulerInterface:
             print("[SCHEDULER] Empty result: No UE to schedule")
         #TODO: можно добавить *reason чтобы возвращал в консоль причину
 
+        self.pdcch_manager.reset_tti()
         self._last_priority_list_full = []
+        self._last_priority_list = []
+        self._last_prioritized_users = []
+        self._last_priority_list_size = 0
+        self._last_avg_priority_value = 0.0
+        if not preserve_pdcch_blocked:
+            self._last_pdcch_blocked_count = 0
         self._update_stats(self._last_tti, 0, 0, 0)
+        self._save_timing_stats(0.0, 0.0, 0.0)
         self._last_allocation = {}
         self._last_users = []
+        self.last_ue_transmitted_bits = {}
+        self._last_ue_capacity_bits = {}
 
         return {
             'allocation': {},
@@ -1432,7 +1485,7 @@ class PDCCHManager:
             SINR, interference, mobility, и истории HARQ NACK. Текущая упрощенная
             модель нам подходит для симуляции на уровне планировщика.
         """
-        if not isinstance(cqi, int) or cqi < 1 or cqi > 15:
+        if not _is_valid_cqi(cqi):
             raise ValueError(
                 f"Invalid CQI: {cqi}. CQI must be an integer in range [1-15]."
             )
@@ -1556,57 +1609,27 @@ class PDCCHManager:
 
     def release_cce(self, ue_id: int) -> bool:
         """
-        Освобождение CCE, выделенных для пользователя (ЗАГЛУШКА для дальнейшей разработки).
-
-        СЦЕНАРИЙ ПРИМЕНЕНИЯ:
-        1. Планировщик успешно выделил PDCCH для пользователя (allocate_cce())
-        2. Планировщик пытается выделить PDSCH ресурсы (RBG)
-        3. PDSCH ресурсы исчерпаны (lte_grid.ALLOCATE_RBG() вернул False)
-        4. Необходимо освободить выделенный PDCCH → вызов release_cce()
-        5. CCE возвращаются в пул доступных для других пользователей
-
-        ПЛАНИРУЕМАЯ ЛОГИКА (v2):
-
-        Шаг 1: Проверка существования выделения
-        Шаг 2: Получение количества выделенных CCE
-        Шаг 3: Уменьшение счетчика
-        Шаг 4: Удаление записи из словаря
-        Шаг 5: Verbose логирование
-        Шаг 6: Возврат успеха
-        ПРИМЕР ИНТЕГРАЦИИ В ПЛАНИРОВЩИК (v2):
-
-        EDGE CASES (граничные случаи):
-        1. Попытка освободить несуществующее выделение:
-           release_cce(ue_id=999) где UE 999 не имеет PDCCH
-           → return False, warning в verbose mode
-        2. Освобождение после reset_tti():
-           Если reset_tti() уже вызван, cce_allocations пуст
-           → return False (ничего не освободить)
-        3. Множественные освобождения:
-           release_cce(1), затем release_cce(1) снова
-           → Первый успешен, второй возвращает False
-
-        Почему отложил до будущего:
-        Сложно интегрировать, требуется вновь переписать логику планировщика
-        Это пока не стоит того, PDSCH обычно имеет больше ресурсов чем PDCCH
-        Поэтому, сначала реализуем базовую блокировку PDCCH
-        А потом уже нужны дополнительные тесты для edge cases
+        Освобождение CCE, выделенных для пользователя в текущем TTI.
 
         Args:
             ue_id: Идентификатор пользователя
 
         Returns:
-            bool: True если освобождение успешно, False если UE не найден
-                  В v1 всегда возвращает False (не реализовано)
+            bool: True если CCE освобождены, False если у UE нет выделения в текущем TTI
         """
-        # TODO: Реализовать PDCCH Release
-        # См. детальное описание планируемой логики в docstring выше
+        if ue_id not in self.cce_allocations:
+            if self.verbose:
+                print(f"[PDCCH] WARNING: release_cce() called for UE {ue_id} with no allocation.")
+            return False
+
+        cce_count = self.cce_allocations.pop(ue_id)
+        self.num_assigned_cce = max(0, self.num_assigned_cce - cce_count)
 
         if self.verbose:
-            print(f"[PDCCH] WARNING: release_cce() called for UE {ue_id} but not implemented in v1. "
-                  f"CCE will be freed automatically in next TTI via reset_tti().")
+            print(f"[PDCCH] RELEASED: UE {ue_id} -> {cce_count} CCE. "
+                  f"Total used: {self.num_assigned_cce}/{self.max_dl_cce}")
 
-        return False  # Заглушка
+        return True
 
 #=============================GETTER-МЕТОДЫ====================================
 
@@ -1735,8 +1758,15 @@ class BestCQIScheduler(SchedulerInterface):
             user['priority'] = self._get_wb_cqi(ue_id)  # Priority = CQI
 
         if self.verbose:
-            avg_priority = sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
-            print(f"[SCHEDULER.BestCQI TTI {tti}] Priority calculation: {len(eligible_ues)} UE, avg priority={avg_priority:.2f}")
+            avg_priority = (
+                sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
+                if eligible_ues
+                else 0.0
+            )
+            print(
+                f"[SCHEDULER.BestCQI TTI {tti}] Priority calculation: "
+                f"{len(eligible_ues)} UE, avg priority={avg_priority:.2f}"
+            )
 
         return eligible_ues
 
@@ -1755,23 +1785,25 @@ class BestCQIScheduler(SchedulerInterface):
         if not ues_with_pdcch:
             return allocation
 
-        remaining_buffer = {
-            user['UE_ID']: user['bs_buffer_size'] * 8
-            for user in ues_with_pdcch}
+        bits_by_ue = {}
+        remaining_buffer = {}
+        for user in ues_with_pdcch:
+            uid = user['UE_ID']
+            cqi = self._get_wb_cqi(uid)
+            rate = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
+            bits_by_ue[uid] = rate
+            remaining_buffer[uid] = (
+                user.get('bs_buffer_size', 0) * 8 if rate > 0 else 0
+            )
 
-        rbg_size  = self.lte_grid.GET_RBG_SIZE()
+        rbg_size = self.lte_grid.GET_RBG_SIZE()
         total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
 
         for rbg_idx in range(total_rbg):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            best_user = None
-            for user in ues_with_pdcch:
-                if remaining_buffer[user['UE_ID']] > 0:
-                    best_user = user
-                    break
-
+            best_user = next(
+                (u for u in ues_with_pdcch if remaining_buffer[u['UE_ID']] > 0),
+                None,
+            )
             if best_user is None:
                 break
 
@@ -1781,12 +1813,7 @@ class BestCQIScheduler(SchedulerInterface):
             if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
                 rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
                 allocation[ue_id].extend(rb_indices)
-
-                # Уменьшаем remaining_buffer
-                cqi             = self._get_wb_cqi(ue_id)
-                bits_per_rb     = self.amc_view.bits_per_rb(cqi)
-                rbg_capacity    = len(rb_indices) * bits_per_rb
-
+                rbg_capacity = len(rb_indices) * bits_by_ue[ue_id]
                 remaining_buffer[ue_id] -= min(remaining_buffer[ue_id], rbg_capacity)
 
         if self.verbose:
@@ -1806,9 +1833,30 @@ class RoundRobinScheduler(SchedulerInterface):
 
     def __init__(self, lte_grid, bs, **kwargs):
         super().__init__(lte_grid, bs, **kwargs)
-        self.rr_rbg_offset = 0 #можно сделать механизм без ротации RBG
-        self.rr_ue_offset = 0
         self.prefilter_strategy = PassThroughPrefilter("Round Robin distributes evenly")
+
+    @property
+    def rr_ue_offset(self) -> int:
+        """Смещение ротации очереди пользователей (хранится в self.state)."""
+        return self.state.rr_ue_offset
+
+    @rr_ue_offset.setter
+    def rr_ue_offset(self, value: int) -> None:
+        self.state.rr_ue_offset = value
+
+    @property
+    def rr_rbg_offset(self) -> int:
+        """Смещение ротации RBG (хранится в self.state)."""
+        return self.state.rr_rbg_offset
+
+    @rr_rbg_offset.setter
+    def rr_rbg_offset(self, value: int) -> None:
+        self.state.rr_rbg_offset = value
+
+    def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
+        if eligible_count > 0:
+            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % eligible_count
+            self.state.rr_rbg_offset = 0
 
     def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
         """
@@ -1823,15 +1871,19 @@ class RoundRobinScheduler(SchedulerInterface):
         else:
             ues_to_plan = num_ues
 
-        start_idx   = self.rr_ue_offset % num_ues
+        start_idx   = self.state.rr_ue_offset % num_ues
         rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
+        rotated_ues = sorted(
+            rotated_ues,
+            key=lambda u: self.state.ue_last_served.get(u['UE_ID'], -1),
+        )
 
         for idx, user in enumerate(rotated_ues):
             user['priority'] = ues_to_plan - idx
 
         if self.verbose:
             top_ue = rotated_ues[0]['UE_ID']
-            print(f"[SCHEDULER.RoundRobin TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.rr_ue_offset})")
+            print(f"[SCHEDULER.RoundRobin TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.state.rr_ue_offset})")
 
         return rotated_ues
 
@@ -1849,7 +1901,7 @@ class RoundRobinScheduler(SchedulerInterface):
         Returns:
             Dict[int, List[int]]: Allocation map {ue_id: [rb_indices]}
         """
-        allocation = {ue['UE_ID']: [] for ue in ues_with_pdcch}
+        allocation = {ue['UE_ID']: [] for ue in [*eligible_ues, *ues_with_pdcch]}
         rbg_size   = self.lte_grid.GET_RBG_SIZE()
         total_rbg  = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
 
@@ -1857,44 +1909,58 @@ class RoundRobinScheduler(SchedulerInterface):
         if num_ues == 0:
             return allocation
 
-        eligible_ids = [ue['UE_ID'] for ue in eligible_ues]
-        ue_index     = self.rr_rbg_offset
-        last_served_idx = -1
+        remaining_buffer = {
+            ue['UE_ID']: ue.get('bs_buffer_size', 0) for ue in ues_with_pdcch
+        }
+        ue_index = self.state.rr_rbg_offset
 
         for rbg_idx in range(total_rbg):
-            ue    = ues_with_pdcch[ue_index % num_ues]
+            ue = ues_with_pdcch[ue_index % num_ues]
             ue_id = ue['UE_ID']
 
-            if ue['bs_buffer_size'] > 0:
-                if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
-                    rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-                    allocation[ue_id].extend(rb_indices)
-
-                    try:
-                        current_idx = eligible_ids.index(ue_id)
-                        if current_idx > last_served_idx:
-                            last_served_idx = current_idx
-                    except ValueError:
-                        pass
-
-                    cqi                 = self._get_wb_cqi(ue_id)
-                    bits_per_rb         = self.amc_view.bits_per_rb(cqi)
-                    transmitted_bits    = len(rb_indices) * bits_per_rb
-                    transmitted_bytes   = transmitted_bits // 8
-                    ue['bs_buffer_size'] = max(0, ue['bs_buffer_size'] - transmitted_bytes)
+            if remaining_buffer[ue_id] > 0:
+                cqi = self._get_wb_cqi(ue_id)
+                if not _is_valid_cqi(cqi):
+                    remaining_buffer[ue_id] = 0
+                else:
+                    bits_per_rb = self.amc.GET_BITS_PER_RB(cqi)
+                    if bits_per_rb <= 0:
+                        remaining_buffer[ue_id] = 0
+                    elif self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
+                        rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
+                        allocation[ue_id].extend(rb_indices)
+                        transmitted_bits = len(rb_indices) * bits_per_rb
+                        transmitted_bytes = transmitted_bits // 8
+                        remaining_buffer[ue_id] = max(
+                            0, remaining_buffer[ue_id] - transmitted_bytes
+                        )
 
             ue_index += 1
 
-        self.rr_rbg_offset = ue_index % num_ues
+        for ue in ues_with_pdcch:
+            uid = ue['UE_ID']
+            if allocation[uid]:
+                self.state.rr_seq += 1
+                self.state.ue_last_served[uid] = self.state.rr_seq
 
-        if last_served_idx >= 0 and len(eligible_ues) > 0:
-            self.rr_ue_offset = (last_served_idx + 1) % len(eligible_ues)
+        queue_size = len(self._last_prioritized_users) or len(eligible_ues)
+        if queue_size > 0 and num_ues < queue_size:
+            # Часть UE из windowed_ues отсечена (нехватка PDCCH или max_dl_ue_tti):
+            # сдвигаем очередь на 1 без двойной ротации RBG
+            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % queue_size
+            self.state.rr_rbg_offset = 0
+        elif any(not allocation[ue['UE_ID']] for ue in ues_with_pdcch):
+            # Часть UE в ues_with_pdcch не получила RB (total_rbg < num_ues):
+            # очередь пересортируется по ue_last_served, сбрасываем RBG-смещение
+            self.state.rr_rbg_offset = 0
+        else:
+            self.state.rr_rbg_offset = ue_index % num_ues
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
             total_rb = sum(len(rbs) for rbs in allocation.values())
             print(f"[SCHEDULER.RoundRobin TTI {tti}] PDSCH: {allocated_ues} UE, {total_rb} RB total "
-                  f"(next_offset={self.rr_rbg_offset})")
+                  f"(next_offset={self.state.rr_rbg_offset})")
 
         return allocation
 
@@ -1924,19 +1990,15 @@ class ProportionalFairScheduler(SchedulerInterface):
             List[Dict]: UE с рассчитанными PF-приоритетами
         """
         for user in eligible_ues:
-            ue_id       = user['UE_ID']
-            cqi         = self._get_wb_cqi(ue_id)
-            bits_per_rb = self.amc_view.bits_per_rb(cqi)
+            ue_id = user['UE_ID']
+            cqi = self._get_wb_cqi(ue_id)
+            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
             rb_per_slot = self.lte_grid.rb_per_slot
             instant_rate = rb_per_slot * bits_per_rb
             avg_throughput = user['ue'].average_throughput
 
-            if avg_throughput <= 0:
-                avg_throughput = 1e-6
-                pf_metric = instant_rate / 1.0
-            else:
-                avg_throughput_per_tti = avg_throughput / 1000
-                pf_metric = instant_rate / avg_throughput_per_tti
+            denom = max(avg_throughput / 1000.0, 1e-6)
+            pf_metric = instant_rate / denom
 
             user['priority']        = pf_metric
             user['instant_rate']    = instant_rate  # Для debug
@@ -1974,21 +2036,25 @@ class ProportionalFairScheduler(SchedulerInterface):
         if not ues_with_pdcch:
             return allocation
 
-        remaining_buffer = {ue['UE_ID']: ue['bs_buffer_size'] * 8 for ue in ues_with_pdcch}
+        bits_by_ue = {}
+        remaining_buffer = {}
+        for user in ues_with_pdcch:
+            uid = user['UE_ID']
+            cqi = self._get_wb_cqi(uid)
+            rate = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
+            bits_by_ue[uid] = rate
+            remaining_buffer[uid] = (
+                user.get('bs_buffer_size', 0) * 8 if rate > 0 else 0
+            )
 
         rbg_size = self.lte_grid.GET_RBG_SIZE()
         total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
 
         for rbg_idx in range(total_rbg):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            best_user = None
-            for user in ues_with_pdcch:
-                if remaining_buffer[user['UE_ID']] > 0:
-                    best_user = user
-                    break
-
+            best_user = next(
+                (u for u in ues_with_pdcch if remaining_buffer[u['UE_ID']] > 0),
+                None,
+            )
             if best_user is None:
                 break
 
@@ -1997,11 +2063,7 @@ class ProportionalFairScheduler(SchedulerInterface):
             if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
                 rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
                 allocation[ue_id].extend(rb_indices)
-
-                cqi             = self._get_wb_cqi(ue_id)
-                bits_per_rb     = self.amc_view.bits_per_rb(cqi)
-                rbg_capacity    = len(rb_indices) * bits_per_rb      # bits
-
+                rbg_capacity = len(rb_indices) * bits_by_ue[ue_id]
                 remaining_buffer[ue_id] -= min(remaining_buffer[ue_id], rbg_capacity)
 
         if self.verbose:
@@ -2054,8 +2116,15 @@ class FDxBestCQIScheduler(SchedulerInterface):
             user['priority'] = self._get_wb_cqi(ue_id)  # Priority = CQI
 
         if self.verbose:
-            avg_priority = sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
-            print(f"[SCHEDULER.FD_BestCQI TTI {tti}] Priority calculation: {len(eligible_ues)} UE, avg priority={avg_priority:.2f}")
+            avg_priority = (
+                sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
+                if eligible_ues
+                else 0.0
+            )
+            print(
+                f"[SCHEDULER.FD_BestCQI TTI {tti}] Priority calculation: "
+                f"{len(eligible_ues)} UE, avg priority={avg_priority:.2f}"
+            )
 
         return eligible_ues
 
@@ -2068,6 +2137,7 @@ class FDxBestCQIScheduler(SchedulerInterface):
         Tie-break: оставляем первого в списке (он уже отсортирован по priority)
         """
         allocation = {user['UE_ID']: [] for user in eligible_ues}
+        self._last_ue_capacity_bits = {}
 
         remaining_buffer = {
             user['UE_ID']: user.get('bs_buffer_size', 0) * 8
@@ -2094,13 +2164,9 @@ class FDxBestCQIScheduler(SchedulerInterface):
                     continue
 
                 # Получаем SB CQI для этого RBG (с fallback на WB)
-                sb_cqi_list = self._get_sb_cqi(ue_id)
-
-                if sb_cqi_list and rbg_idx < len(sb_cqi_list):
-                    cqi = sb_cqi_list[rbg_idx] if sb_cqi_list[rbg_idx] > 0 else self._get_wb_cqi(ue_id)
-                else:
-                    cqi = self._get_wb_cqi(ue_id)
-
+                cqi = _resolve_rbg_cqi(
+                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
+                )
                 if cqi <= 0:
                     continue
 
@@ -2120,6 +2186,9 @@ class FDxBestCQIScheduler(SchedulerInterface):
 
             rbg_capacity = rbg_width * bits_per_rb
             remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+            self._last_ue_capacity_bits[ue_id] = (
+                self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
+            )
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -2164,9 +2233,30 @@ class FDxFairGreedyScheduler(SchedulerInterface):
 
     def __init__(self, lte_grid, bs, **kwargs):
         super().__init__(lte_grid, bs, **kwargs)
-        self.rr_rbg_offset = 0 #можно сделать механизм без ротации RBG
-        self.rr_ue_offset = 0
         self.prefilter_strategy = PassThroughPrefilter("FD-FGS per-RBG selection")
+
+    @property
+    def rr_ue_offset(self) -> int:
+        """Смещение ротации очереди пользователей (хранится в self.state)."""
+        return self.state.rr_ue_offset
+
+    @rr_ue_offset.setter
+    def rr_ue_offset(self, value: int) -> None:
+        self.state.rr_ue_offset = value
+
+    @property
+    def rr_rbg_offset(self) -> int:
+        """Смещение ротации RBG (хранится в self.state)."""
+        return self.state.rr_rbg_offset
+
+    @rr_rbg_offset.setter
+    def rr_rbg_offset(self, value: int) -> None:
+        self.state.rr_rbg_offset = value
+
+    def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
+        if eligible_count > 0:
+            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % eligible_count
+            self.state.rr_rbg_offset = 0
 
     def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
         """
@@ -2185,7 +2275,7 @@ class FDxFairGreedyScheduler(SchedulerInterface):
         else:
             ues_to_plan = num_ues
 
-        start_idx   = self.rr_ue_offset % num_ues
+        start_idx   = self.state.rr_ue_offset % num_ues
         rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
 
         for idx, user in enumerate(rotated_ues):
@@ -2193,7 +2283,7 @@ class FDxFairGreedyScheduler(SchedulerInterface):
 
         if self.verbose:
             top_ue = rotated_ues[0]['UE_ID']
-            print(f"[SCHEDULER.FDxFGS TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.rr_ue_offset})")
+            print(f"[SCHEDULER.FDxFGS TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.state.rr_ue_offset})")
 
         return rotated_ues
 
@@ -2206,6 +2296,7 @@ class FDxFairGreedyScheduler(SchedulerInterface):
         Tie-break: оставляем первого в списке (он уже отсортирован по priority)
         """
         allocation  = {user['UE_ID']: [] for user in eligible_ues}
+        self._last_ue_capacity_bits = {}
         rbg_size    = self.lte_grid.GET_RBG_SIZE()
         total_rbg   = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
 
@@ -2214,7 +2305,7 @@ class FDxFairGreedyScheduler(SchedulerInterface):
             return allocation
 
         eligible_id_map = {ue['UE_ID']: idx for idx, ue in enumerate(eligible_ues)}
-        ue_index        = self.rr_rbg_offset
+        ue_index        = self.state.rr_rbg_offset
         last_served_idx = -1
 
         remaining_buffer = {
@@ -2245,12 +2336,9 @@ class FDxFairGreedyScheduler(SchedulerInterface):
                     if ue_id in served_in_round:
                         continue
 
-                    sb = self._get_sb_cqi(ue_id)
-                    if sb and rbg_idx < len(sb):
-                        cqi = sb[rbg_idx] if sb[rbg_idx] > 0 else self._get_wb_cqi(ue_id)
-                    else:
-                        cqi = self._get_wb_cqi(ue_id)
-
+                    cqi = _resolve_rbg_cqi(
+                        self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
+                    )
                     if cqi <= 0:
                         continue
 
@@ -2278,6 +2366,9 @@ class FDxFairGreedyScheduler(SchedulerInterface):
                 rbg_capacity    = rbg_width * bits_per_rb
 
                 remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+                self._last_ue_capacity_bits[ue_id] = (
+                    self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
+                )
 
                 served_in_round.add(ue_id)
                 ue_index += 1
@@ -2286,15 +2377,15 @@ class FDxFairGreedyScheduler(SchedulerInterface):
                 current_idx = eligible_id_map.get(ue_id, -1)
                 last_served_idx = current_idx
 
-        self.rr_rbg_offset = ue_index % num_ues
+        self.state.rr_rbg_offset = ue_index % num_ues
         if last_served_idx >= 0 and len(eligible_ues) > 0:
-            self.rr_ue_offset = (last_served_idx + 1) % len(eligible_ues)
+            self.state.rr_ue_offset = (last_served_idx + 1) % len(eligible_ues)
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
             total_rb      = sum(len(rbs) for rbs in allocation.values())
             print(f"[SCHEDULER.FDхFGS TTI {tti}] PDSCH: {allocated_ues} UE, {total_rb} RB total "
-                  f"(next_offset={self.rr_rbg_offset})")
+                  f"(next_offset={self.state.rr_rbg_offset})")
 
         return allocation
 
@@ -2357,19 +2448,15 @@ class FDxProportionalFairScheduler(SchedulerInterface):
             List[Dict]: windowed_ues с заполненными 'priority' и 'instant_rate'.
         """
         for user in windowed_ues:
-            ue_id        = user['UE_ID']
-            cqi          = self._get_wb_cqi(ue_id)
-            bits_per_rb  = self.amc_view.bits_per_rb(cqi)
+            ue_id = user['UE_ID']
+            cqi = self._get_wb_cqi(ue_id)
+            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
             instant_rate = self.lte_grid.rb_per_slot * bits_per_rb
 
             avg_throughput = user['ue'].average_throughput
 
-            if avg_throughput <= 0:
-                avg_throughput = 1e-6
-                pf_metric = instant_rate / 1.0
-            else:
-                avg_throughput_per_tti = avg_throughput / 1000
-                pf_metric = instant_rate / avg_throughput_per_tti
+            denom = max(avg_throughput / 1000.0, 1e-6)
+            pf_metric = instant_rate / denom
 
             user['priority']     = pf_metric
             user['instant_rate'] = instant_rate
@@ -2394,6 +2481,7 @@ class FDxProportionalFairScheduler(SchedulerInterface):
                         eligible_ues: List[Dict]):
 
         allocation = {u['UE_ID']: [] for u in eligible_ues}
+        self._last_ue_capacity_bits = {}
 
         if not ues_with_pdcch:
             return allocation
@@ -2419,14 +2507,9 @@ class FDxProportionalFairScheduler(SchedulerInterface):
                 if remaining_buffer[ue_id] <= 0:
                     continue
 
-                sb_cqi_list = self._get_sb_cqi(ue_id)
-                if (sb_cqi_list and rbg_idx < len(sb_cqi_list)
-                    and sb_cqi_list[rbg_idx] > 0
-                ):
-                    cqi = sb_cqi_list[rbg_idx]
-                else:
-                    cqi = self._get_wb_cqi(ue_id)
-
+                cqi = _resolve_rbg_cqi(
+                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
+                )
                 if cqi <= 0:
                     continue
 
@@ -2434,7 +2517,7 @@ class FDxProportionalFairScheduler(SchedulerInterface):
                 r_j_k       = rbg_width * bits_per_rb
 
                 avg_tput = user['ue'].average_throughput
-                denom    = 1.0 if avg_tput <= 0 else (avg_tput / 1000.0)
+                denom    = max(avg_tput / 1000.0, 1e-6)
                 metric   = r_j_k / denom
 
                 if metric > best_metric:
@@ -2453,6 +2536,9 @@ class FDxProportionalFairScheduler(SchedulerInterface):
 
             allocation[best_ueid].extend(best_rb_indices)
             remaining_buffer[best_ueid] = max(0, remaining_buffer[best_ueid] - best_rbg_bits)
+            self._last_ue_capacity_bits[best_ueid] = (
+                self._last_ue_capacity_bits.get(best_ueid, 0) + best_rbg_bits
+            )
 
         if self.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -2570,6 +2656,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
 
         """
         allocation = {u['UE_ID']: [] for u in eligible_ues}
+        self._last_ue_capacity_bits = {}
 
         if not ues_with_pdcch:
             return allocation
@@ -2610,7 +2697,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
             rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
             rbg_width = len(rb_indices)
             best_metric = -1.0
-            best_flow_user = (0, 0)
+            best_flow_user = (None, 0)
             best_user_cqi = 0
 
             GbrHOLgroup = {grp: flows for grp, flows in GbrHOLgroup.items() if flows}
@@ -2642,36 +2729,31 @@ class BasicQosAwareScheduler(SchedulerInterface):
                 sb_cqi_list = self._get_sb_cqi(ue_id)
 
                 if self.metric_mode == "coita":
-                    if (sb_cqi_list and rbg_idx < len(sb_cqi_list)
-                        and sb_cqi_list[rbg_idx] > 0
+                    if (
+                        isinstance(sb_cqi_list, list)
+                        and rbg_idx < len(sb_cqi_list)
+                        and _is_valid_cqi(sb_cqi_list[rbg_idx])
                     ):
-                        cqi_sum = sum(sb_cqi_list)
+                        cqi_sum = sum(v for v in sb_cqi_list if _is_valid_cqi(v))
                         cqi = sb_cqi_list[rbg_idx]
-
-                        if cqi <= 0:
-                            continue
-                    
                         cqa_metric = cqi / cqi_sum
-
                     else:
                         cqi = self._get_wb_cqi(ue_id)
+                        if not _is_valid_cqi(cqi):
+                            continue
                         cqa_metric = cqi
 
                 elif self.metric_mode == "pf":
-                    if (sb_cqi_list and rbg_idx < len(sb_cqi_list)
-                        and sb_cqi_list[rbg_idx] > 0
-                    ):
-                        cqi = sb_cqi_list[rbg_idx]
-                    else:
-                        cqi = self._get_wb_cqi(ue_id)
-
+                    cqi = _resolve_rbg_cqi(
+                        sb_cqi_list, rbg_idx, self._get_wb_cqi(ue_id)
+                    )
                     if cqi <= 0:
                         continue
 
                     bits_per_rb = self.amc_view.bits_per_rb(cqi)
                     r_j_k = rbg_width * bits_per_rb
                     avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                    denom = 1.0 if avg_tput <= 0 else (avg_tput / 1000.0)
+                    denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                     cqa_metric = r_j_k / denom
 
                 hol_delay = HOLdelays.get((ue_id, qci))
@@ -2686,7 +2768,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
                     best_user_cqi = cqi
 
             best_ue_id, qci = best_flow_user
-            if best_ue_id == 0:
+            if best_ue_id is None:
                 continue
 
             allocate_rbg = self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, best_ue_id)
@@ -2698,6 +2780,9 @@ class BasicQosAwareScheduler(SchedulerInterface):
             bits_per_rb = self.amc_view.bits_per_rb(best_user_cqi)
             allocated_rbs_size = rbg_width * bits_per_rb
             remaining_buffer[best_ue_id] = max(0, remaining_buffer[best_ue_id] - allocated_rbs_size)
+            self._last_ue_capacity_bits[best_ue_id] = (
+                self._last_ue_capacity_bits.get(best_ue_id, 0) + allocated_rbs_size
+            )
 
             if remaining_buffer[best_ue_id] <= 0:
                 if best_flow_user in selected_group:
@@ -2798,6 +2883,7 @@ class QosAwareScheduler(SchedulerInterface):
 
         """
         allocation = {u['UE_ID']: [] for u in eligible_ues}
+        self._last_ue_capacity_bits = {}
 
         if not ues_with_pdcch:
             return allocation
@@ -2834,7 +2920,8 @@ class QosAwareScheduler(SchedulerInterface):
             rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
             rbg_width = len(rb_indices)
             best_metric = -1.0
-            best_flow_user = (0, 0)
+            best_flow_user = (None, 0)
+            best_rbg_bits = 0
 
             flows_for_schedule = [
                 flow for flow in flows_for_schedule
@@ -2845,22 +2932,16 @@ class QosAwareScheduler(SchedulerInterface):
                 break
 
             for ue_id, qci in flows_for_schedule:
-
-                sb_cqi_list = self._get_sb_cqi(ue_id)
-                if (sb_cqi_list and rbg_idx < len(sb_cqi_list)
-                    and sb_cqi_list[rbg_idx] > 0
-                ):
-                    cqi = sb_cqi_list[rbg_idx]
-                else:
-                    cqi = self._get_wb_cqi(ue_id)
-
+                cqi = _resolve_rbg_cqi(
+                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
+                )
                 if cqi <= 0:
                     continue
 
                 bits_per_rb = self.amc_view.bits_per_rb(cqi)
                 r_j_k = rbg_width * bits_per_rb
                 avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                denom = 1.0 if avg_tput <= 0 else (avg_tput / 1000.0)
+                denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                 pf_metric = r_j_k / (denom ** 0.6)
 
                 if GLOBALS.is_gbr(qci):
@@ -2873,9 +2954,10 @@ class QosAwareScheduler(SchedulerInterface):
                 if metric > best_metric:
                     best_metric = metric
                     best_flow_user = (ue_id, qci)
+                    best_rbg_bits = r_j_k
 
             best_ue_id, qci = best_flow_user
-            if best_ue_id == 0:
+            if best_ue_id is None:
                 continue
 
             allocate_rbg = self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, best_ue_id)
@@ -2883,14 +2965,14 @@ class QosAwareScheduler(SchedulerInterface):
                 continue
 
             allocation[best_ue_id].extend(rb_indices)
+            self.allocation_flow[best_flow_user] += best_rbg_bits
+            self._last_ue_capacity_bits[best_ue_id] = (
+                self._last_ue_capacity_bits.get(best_ue_id, 0) + best_rbg_bits
+            )
 
-            wb_cqi = self._get_wb_cqi(best_ue_id)
-            bits_per_rb_wb = self.amc_view.bits_per_rb(wb_cqi)
-            bits_for_flow = rbg_width * bits_per_rb_wb
-            self.allocation_flow[best_flow_user] += bits_for_flow
-
-            remaining_flow_buffer[best_flow_user] = max(0, remaining_flow_buffer[best_flow_user] - 
-                                                        bits_for_flow)
+            remaining_flow_buffer[best_flow_user] = max(
+                0, remaining_flow_buffer[best_flow_user] - best_rbg_bits
+            )
             
         return allocation
     
@@ -2989,6 +3071,16 @@ class QosAwareScheduler(SchedulerInterface):
 #==============================================================================
 #                    ИНТЕРФЕЙСЫ СТРАТЕГИЙ И VIEW-АДАПТЕРЫ
 #==============================================================================
+
+@dataclass(slots=True)
+class SchedulerState:
+    """Явное состояние ротации планировщика (шаги M2a/M2b)."""
+
+    rr_ue_offset: int = 0
+    rr_rbg_offset: int = 0
+    ue_last_served: Dict[int, int] = field(default_factory=dict)
+    rr_seq: int = 0
+
 
 class CqiView(Protocol):
     """Контракт чтения широкополосного (WB) и подполосного (SB) CQI."""
@@ -3094,7 +3186,7 @@ class ResourcePrefilter(Protocol):
 
 
 class DefaultPrefilter:
-    """Базовая оценка загрузки PDSCH с порогом 95% (BestCQI, ProportionalFair)."""
+    """Базовая оценка PDSCH; прекращает отбор, когда оценка покрывает всю полосу."""
 
     __slots__ = ()
 
@@ -3110,24 +3202,11 @@ class DefaultPrefilter:
         total_rb = grid.rb_per_slot
         estimated_rb = 0.0
         selected_ues = []
-        pdsch_threshold = total_rb * 0.95
-
-        for idx, user in enumerate(priority_list):
-            ue_id = user['UE_ID']
-            wb_cqi = cqi.get_wb(ue_id)
-            bits_per_rb = amc.bits_per_rb(wb_cqi)
-            buffer_bits = user['bs_buffer_size'] * 8
-            rb_needed = min(buffer_bits // bits_per_rb, total_rb)
-
-            if idx == 0:
-                selected_ues.append(user)
-                estimated_rb += rb_needed
-                continue
-
-            if estimated_rb + rb_needed >= pdsch_threshold:
+        for user in priority_list:
+            if selected_ues and estimated_rb >= total_rb:
                 if verbose:
                     remaining = len(priority_list) - len(selected_ues)
-                    pct = estimated_rb / total_rb * 100
+                    pct = (estimated_rb / total_rb * 100) if total_rb > 0 else 0.0
                     print(
                         f"[SCHEDULER TTI {tti}] PDSCH estimation threshold reached "
                         f"({estimated_rb:.0f}/{total_rb} RB = {pct:.1f}%), "
@@ -3135,12 +3214,22 @@ class DefaultPrefilter:
                     )
                 break
 
+            ue_id = user['UE_ID']
+            wb_cqi = cqi.get_wb(ue_id)
+            if not _is_valid_cqi(wb_cqi):
+                continue
+            bits_per_rb = amc.bits_per_rb(wb_cqi)
+            if bits_per_rb <= 0:
+                continue
+            buffer_bits = user.get('bs_buffer_size', 0) * 8
+            rb_needed = min(math.ceil(buffer_bits / bits_per_rb), total_rb)
+
             selected_ues.append(user)
-            estimated_rb += rb_needed
+            estimated_rb = min(estimated_rb + rb_needed, float(max(total_rb, 0)))
 
         if verbose and selected_ues:
             excluded = len(priority_list) - len(selected_ues)
-            pct = estimated_rb / total_rb * 100
+            pct = (estimated_rb / total_rb * 100) if total_rb > 0 else 0.0
             print(
                 f"[SCHEDULER TTI {tti}] After estimation: "
                 f"{len(selected_ues)} UE selected, {excluded} UE excluded"
