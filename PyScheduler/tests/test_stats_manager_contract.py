@@ -246,6 +246,7 @@ def test_legacy_pdcch_collector_keys_and_detailed():
             return {
                 "pdcch_cce_total_count": 32,
                 "pdcch_cce_allocated_count": 12,
+                "pdcch_blocked_ue_count": 1,
                 "pdcch_cce_utilization_pct": 37.5,
                 "pdcch_ue_cce_allocations": {1: 4, 2: 8},
             }
@@ -256,6 +257,7 @@ def test_legacy_pdcch_collector_keys_and_detailed():
     agg_basic = collector.collect_aggregated(0, MetricLevel.BASIC)
     assert agg_basic["pdcch_cce_total_count"] == 32
     assert agg_basic["pdcch_cce_allocated_count"] == 12
+    assert agg_basic["pdcch_blocked_ue_count"] == 1
     assert "pdcch_cce_utilization_pct" not in agg_basic
 
     agg_adv = collector.collect_aggregated(0, MetricLevel.ADVANCED)
@@ -452,3 +454,71 @@ def test_qos_with_and_without_provider_and_end_to_end_export(tmp_path):
     json_files = mgr_json.export_all()
     assert len(json_files) == 3
     assert json.loads((tmp_path / "sim_json.json").read_text(encoding="utf-8"))[0]["pdcch_cce_allocated_count"] == 10
+
+
+def test_detailed_merge_preserves_nonzero_and_deduplicates_qos(tmp_path):
+    class FirstCollector(BaseStatsCollector):
+        def __init__(self):
+            super().__init__("first")
+
+        def collect_detailed(self, tti, level):
+            return {
+                1: {
+                    "rb_allocated": 12,
+                    "buffer_size_bytes": 0,
+                    "throughput_bps": 4_000_000,
+                }
+            }
+
+        def collect_custom_records(self, tti, level):
+            return {
+                "tti": tti,
+                "qos_ue_metrics": {
+                    "1": {"buffer_size": {1: 600}, "bytes_transmitted": {1: 500}},
+                },
+            }
+
+    class SecondCollector(BaseStatsCollector):
+        def __init__(self):
+            super().__init__("second")
+
+        def collect_detailed(self, tti, level):
+            return {
+                1: {
+                    "rb_allocated": 0,
+                    "buffer_size_bytes": 600,
+                    "throughput_bps": 0,
+                }
+            }
+
+        def collect_custom_records(self, tti, level):
+            return {
+                "tti": tti,
+                "qos_ue_metrics": {
+                    "1": {"buffer_size": {1: 600}, "bytes_transmitted": {1: 500}},
+                },
+            }
+
+    mgr = StatsManager(
+        config=StatisticsConfig(
+            output_dir=str(tmp_path),
+            file_prefix="dedup",
+            auto_register_legacy=False,
+        )
+    )
+    mgr.register_collector(FirstCollector(), level=MetricLevel.FULL)
+    mgr.register_collector(SecondCollector(), level=MetricLevel.FULL)
+    mgr.collect(0)
+
+    det = mgr.get_detailed_history()
+    assert len(det) == 1
+    assert det[0]["ue_metrics"]["1"]["rb_allocated"] == 12
+    assert det[0]["ue_metrics"]["1"]["buffer_size_bytes"] == 600
+    assert det[0]["ue_metrics"]["1"]["throughput_bps"] == 4_000_000
+
+    assert len(mgr.qos_history) == 1
+    mgr.export_qos_csv(str(tmp_path / "dedup_qos.csv"), locale="ru")
+    with open(tmp_path / "dedup_qos.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter=";"))
+    assert len(rows) == 1
+    assert rows[0]["bits_transmitted"] == "4000"

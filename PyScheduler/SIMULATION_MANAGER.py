@@ -388,6 +388,8 @@ class SimulationManager:
 
         # Поток для прогресс-бара всегда направляется в оригинальный stderr терминала
         progress_stream = getattr(sys, "__stderr__", None) or sys.stderr
+        is_tty = hasattr(progress_stream, "isatty") and progress_stream.isatty()
+        cursor_hidden = False
 
         # Настройка вывода в файл при verbose
         if self._to_file:
@@ -429,6 +431,13 @@ class SimulationManager:
                 position=1,
                 leave=True,
             )
+            if is_tty:
+                try:
+                    progress_stream.write("\033[?25l")
+                    progress_stream.flush()
+                    cursor_hidden = True
+                except OSError:
+                    pass
 
             # -----------------------------------------------------------------
             # Основной цикл TTI (чистая оркестрация)
@@ -498,6 +507,12 @@ class SimulationManager:
                 pbar.close()
             if sbar is not None:
                 sbar.close()
+            if cursor_hidden:
+                try:
+                    progress_stream.write("\033[?25h")
+                    progress_stream.flush()
+                except OSError:
+                    pass
             if self._to_file and self._log_file:
                 sys.stdout = self._original_stdout
                 sys.stderr = self._original_stderr
