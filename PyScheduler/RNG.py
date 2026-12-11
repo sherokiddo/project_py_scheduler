@@ -402,7 +402,7 @@ class RngStream:
         target_stream = (1 << 63) + self.stream_idx
         self._build_cache()
         self._advance_nth_by(target_stream, 127, self.state)
-        self._advance_nth_by(self.run_idx, 76, self.state)
+        self._advance_nth_by(self.run_idx - 1, 76, self.state)
 
     def rand_u01(self) -> float:
         """
@@ -620,7 +620,7 @@ class RandomGenerator:
     """
 
     _MAX_REJECTION_ATTEMPTS: int = 100_000
-    _MIN_NORMAL_BOUND_RATIO: float = 1e-6
+    _MIN_NORMAL_BOUND_RATIO: float = 1e-3
 
     _ENGINES: Dict[str, Type[UniformEngine]] = {
         "MRG32k3a": RngStream,
@@ -854,7 +854,10 @@ class RandomGenerator:
 
         if bound > 0.0:
             u = stream.rand_u01()
-            scaled = -u * math.expm1(-bound / mean)
+            neg_expm1 = -math.expm1(-bound / mean)
+            if neg_expm1 == 0.0:
+                return u * bound
+            scaled = u * neg_expm1
             if scaled >= 1.0:
                 return bound
             sample = -mean * math.log1p(-scaled)
