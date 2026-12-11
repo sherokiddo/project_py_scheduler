@@ -11,21 +11,24 @@
 #   (streams) и прогонов (runs) для воспроизводимости экспериментов.
 #
 # Происхождение алгоритмов (Provenance):
-#   - Портированные из ns-3 компоненты (лицензия GPLv2): математическое ядро
-#     RngStream (MRG32k3a, P. L'Ecuyer et al., 2002), матрицы переходов, кэш
-#     двоичных степеней и базовые формулы распределений перенесены из ns-3 для
-#     побитовой кросс-валидации сценариев. В следующей задаче заимствованные
-#     математические блоки будут переписаны заново по открытой математической
-#     спецификации P. L'Ecuyer с сохранением ns-3 в качестве эталона для тестов.
-#   - Самостоятельно разработанные компоненты PyScheduler: ядро PhiloxStream
-#     (Philox4x64-10, J. K. Salmon et al., SC'11, 2011), интерфейсы
-#     UniformEngine и RandomProvider, строгая валидация параметров, защита от
-#     переполнения float64 и зависания циклов отбраковки, потокобезопасная
-#     инициализация кэша матриц, целочисленный get_integer() и реестр потоков
-#     StreamAllocator.
+#   - Чистая реализация по открытым спецификациям (Clean-Room):
+#     - Ядро RngStream (MRG32k3a): реализовано с нуля по открытым публикациям
+#       P. L'Ecuyer (1999, "Good Parameters and Implementations for Combined Multiple
+#       Recursive Random Number Generators"; 2002, "An Object-Oriented Random-Number
+#       Package with Many Long Streams and Substreams") на точной целочисленной
+#       модульной арифметике Python и двоичном возведении матриц перехода в степень.
+#       Заимствования исходного кода из ns-3 (GPLv2) отсутствуют; эталонная
+#       реализация ns3::RngStream используется исключительно как внешний оракул
+#       в тестах побитовой эквивалентности.
+#     - Ядро PhiloxStream: Philox4x64-10 (J. K. Salmon et al., SC'11, 2011).
+#   - Самостоятельно разработанные компоненты PyScheduler: интерфейсы UniformEngine
+#     и RandomProvider, фасад распределений RandomGenerator (uniform, полярный
+#     метод Бокса — Мюллера для normal, аналитическое усечение для exponential,
+#     точный отбор get_integer), защита граничных случаев float64 и переполнения,
+#     потокобезопасная инициализация кэша матриц и реестр потоков StreamAllocator.
 #
-# Версия: 2.0.2
-# Дата последнего изменения: 2026-11-20
+# Версия: 2.1.0
+# Дата последнего изменения: 2026-12-11
 # Автор: Шаимов Богдан
 # Версия Python Kernel: 3.12.9
 # v.1.1.0:
@@ -54,6 +57,12 @@
 # - Удален параметр stream_offset из RandomProvider и RandomGenerator.
 # - В StreamAllocator номер потока вычисляется хешированием ключа (blake2b)
 #   независимо от порядка регистрации, введено правило единственного владельца ключа.
+# v.2.1.0:
+# - Порог отсечения bound / std в normal() сужен до 1e-3.
+# - В exponential() добавлен асимптотический fallback u * bound при андерфлоу float64.
+# - Сдвиг прогона run_idx в RngStream выровнен на (run_idx - 1) * 2^76.
+# - Ядро RngStream (MRG32k3a) переписано с нуля по открытой спецификации L'Ecuyer
+#   на точной целочисленной арифметике с сохранением побитовой эквивалентности.
 #------------------------------------------------------------------------------
 """
 
@@ -315,70 +324,117 @@ def _validate_seed(seed: int) -> int:
 
 class RngStream:
     """
-    Математическое ядро генератора ПСЧ по алгоритму MRG32k3a (L'Ecuyer, 2002).
+    Чистая реализация генератора MRG32k3a по спецификации P. L'Ecuyer (1999, 2002).
 
-    Разделение последовательности на независимые потоки (шаг 2^127) и прогоны (шаг 2^76)
-    выполняется с помощью предвычисленного кэша матриц перехода.
+    Выполняет пошаговую генерацию в точной целочисленной модульной арифметике
+    и разбиение периода на независимые потоки (шаг 2^127) и прогоны (шаг 2^76)
+    через двоичное возведение матриц перехода 3x3 в степень по модулям m1, m2.
 
     Attributes:
         seed (int): Зерно генератора в диапазоне [1, 4294944442] (0 заменяется на 12345).
         stream_idx (int): Индекс независимого потока в диапазоне [0, 2^63 - 1].
         run_idx (int): Номер прогона внутри потока в диапазоне [1, 2^51].
-        state (List[float]): Вектор текущего состояния из 6 элементов.
+        state (List[int]): Целочисленный вектор состояния [x0, x1, x2, y0, y1, y2].
 
     """
 
-    m1 = float(MRG_M1)
-    m2 = float(MRG_M2)
-    norm = 1.0 / (m1 + 1.0)
-    a12 = 1403580.0
-    a13n = 810728.0
-    a21 = 527612.0
-    a23n = 1370589.0
+    _M1: int = MRG_M1
+    _M2: int = MRG_M2
+    _A12: int = 1403580
+    _A13N: int = 810728
+    _A21: int = 527612
+    _A23N: int = 1370589
+    _NORM: float = 1.0 / (MRG_M1 + 1)
 
-    A1p0 = [
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-810728.0, 1403580.0, 0.0],
-    ]
-
-    A2p0 = [
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-1370589.0, 0.0, 527612.0],
-    ]
+    _TRANSITION_1: Tuple[Tuple[int, ...], ...] = (
+        (0, 1, 0),
+        (0, 0, 1),
+        ((-_A13N) % _M1, _A12, 0),
+    )
+    _TRANSITION_2: Tuple[Tuple[int, ...], ...] = (
+        (0, 1, 0),
+        (0, 0, 1),
+        ((-_A23N) % _M2, 0, _A21),
+    )
 
     _cache_lock = threading.Lock()
     _cache_built: bool = False
-    _cache_A1: Tuple[Tuple[Tuple[float, ...], ...], ...] = ()
-    _cache_A2: Tuple[Tuple[Tuple[float, ...], ...], ...] = ()
+    _cache_A1: Tuple[Tuple[Tuple[int, ...], ...], ...] = ()
+    _cache_A2: Tuple[Tuple[Tuple[int, ...], ...], ...] = ()
+
+    @staticmethod
+    def _mul_matrix_mod(
+        left: Tuple[Tuple[int, ...], ...],
+        right: Tuple[Tuple[int, ...], ...],
+        modulus: int,
+    ) -> Tuple[Tuple[int, ...], ...]:
+        """Умножение матриц 3x3 в кольце остатков по модулю modulus."""
+        return tuple(
+            tuple(
+                sum(left[row][k] * right[k][col] for k in range(3)) % modulus
+                for col in range(3)
+            )
+            for row in range(3)
+        )
+
+    @staticmethod
+    def _apply_matrix_mod(
+        matrix: Tuple[Tuple[int, ...], ...],
+        vector: Tuple[int, int, int],
+        modulus: int,
+    ) -> Tuple[int, int, int]:
+        """Умножение матрицы перехода 3x3 на вектор состояния длиной 3 по модулю modulus."""
+        return (
+            (matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2]) % modulus,
+            (matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2]) % modulus,
+            (matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2]) % modulus,
+        )
 
     @classmethod
     def _build_cache(cls) -> None:
-        """
-        Потокобезопасное заполнение кэша двоичных степеней матриц перехода A1 и A2.
-        """
+        """Потокобезопасное предвычисление степеней матриц перехода A^(2^p) mod m (p=1..190)."""
         if cls._cache_built:
             return
         with cls._cache_lock:
             if cls._cache_built:
                 return
-            curr_a1 = [[cls.A1p0[i][j] for j in range(3)] for i in range(3)]
-            curr_a2 = [[cls.A2p0[i][j] for j in range(3)] for i in range(3)]
+            power_a1 = cls._TRANSITION_1
+            power_a2 = cls._TRANSITION_2
             cache_a1 = []
             cache_a2 = []
             for _ in range(190):
-                curr_a1 = cls._mat_mat_mod_m(curr_a1, curr_a1, cls.m1)
-                curr_a2 = cls._mat_mat_mod_m(curr_a2, curr_a2, cls.m2)
-                cache_a1.append(tuple(tuple(row) for row in curr_a1))
-                cache_a2.append(tuple(tuple(row) for row in curr_a2))
+                power_a1 = cls._mul_matrix_mod(power_a1, power_a1, cls._M1)
+                power_a2 = cls._mul_matrix_mod(power_a2, power_a2, cls._M2)
+                cache_a1.append(power_a1)
+                cache_a2.append(power_a2)
             cls._cache_A1 = tuple(cache_a1)
             cls._cache_A2 = tuple(cache_a2)
             cls._cache_built = True
 
+    @classmethod
+    def _jump_steps(cls, state: List[int], steps: int) -> List[int]:
+        """Сдвиг состояния вперед ровно на steps шагов через двоичное разложение."""
+        if steps == 0:
+            return list(state)
+        cls._build_cache()
+        s1 = (state[0] % cls._M1, state[1] % cls._M1, state[2] % cls._M1)
+        s2 = (state[3] % cls._M2, state[4] % cls._M2, state[5] % cls._M2)
+        remaining = int(steps)
+        while remaining > 0:
+            lsb = remaining & -remaining
+            power = lsb.bit_length() - 1
+            remaining ^= lsb
+            if power == 0:
+                mat1, mat2 = cls._TRANSITION_1, cls._TRANSITION_2
+            else:
+                mat1, mat2 = cls._cache_A1[power - 1], cls._cache_A2[power - 1]
+            s1 = cls._apply_matrix_mod(mat1, s1, cls._M1)
+            s2 = cls._apply_matrix_mod(mat2, s2, cls._M2)
+        return [s1[0], s1[1], s1[2], s2[0], s2[1], s2[2]]
+
     def __init__(self, seed: int = 12345, stream_idx: int = 0, run_idx: int = 1):
         """
-        Инициализация состояния потока MRG32k3a и сдвиг к заданному потоку и прогону.
+        Инициализация состояния потока MRG32k3a и переход к (stream_idx, run_idx).
 
         Args:
             seed (int, optional): Начальное зерно генератора в [0, 4294944442]
@@ -397,99 +453,27 @@ class RngStream:
         self.run_idx = _validate_int_param(
             run_idx, "run_idx", min_allowed=1, max_allowed=MAX_RUN_IDX
         )
-        self.state = [float(self.seed)] * 6
-
-        target_stream = (1 << 63) + self.stream_idx
-        self._build_cache()
-        self._advance_nth_by(target_stream, 127, self.state)
-        self._advance_nth_by(self.run_idx - 1, 76, self.state)
+        total_steps = (((1 << 63) + self.stream_idx) << 127) + ((self.run_idx - 1) << 76)
+        self.state = self._jump_steps([self.seed] * 6, total_steps)
 
     def rand_u01(self) -> float:
         """
-        Выполнение одного шага алгоритма MRG32k3a и возврат числа из [0.0, 1.0).
+        Выполнение одного шага алгоритма MRG32k3a и возврат числа из (0.0, 1.0).
 
         Returns:
-            float: Псевдослучайное число на полуинтервале [0.0, 1.0).
+            float: Псевдослучайное число на интервале (0.0, 1.0).
 
         """
-        p1 = self.a12 * self.state[1] - self.a13n * self.state[0]
-        k1 = int(p1 / self.m1)
-        p1 -= k1 * self.m1
-        if p1 < 0.0:
-            p1 += self.m1
-        self.state[0], self.state[1], self.state[2] = self.state[1], self.state[2], p1
+        x0, x1, x2, y0, y1, y2 = self.state
+        x_next = (self._A12 * x1 - self._A13N * x0) % self._M1
+        y_next = (self._A21 * y2 - self._A23N * y0) % self._M2
+        self.state[0], self.state[1], self.state[2] = x1, x2, x_next
+        self.state[3], self.state[4], self.state[5] = y1, y2, y_next
 
-        p2 = self.a21 * self.state[5] - self.a23n * self.state[3]
-        k2 = int(p2 / self.m2)
-        p2 -= k2 * self.m2
-        if p2 < 0.0:
-            p2 += self.m2
-        self.state[3], self.state[4], self.state[5] = self.state[4], self.state[5], p2
-
-        if p1 > p2:
-            return (p1 - p2) * self.norm
-        return (p1 - p2 + self.m1) * self.norm
-
-    @staticmethod
-    def _mult_mod_m(a: float, s: float, c: float, m: float) -> float:
-        """
-        Вычисление (a * s + c) mod m в точной целочисленной арифметике.
-        """
-        return float((int(a) * int(s) + int(c)) % int(m))
-
-    @classmethod
-    def _mat_vec_mod_m(
-        cls, A: List[List[float]], s: List[float], m: float
-    ) -> List[float]:
-        """
-        Умножение матрицы 3x3 на вектор-столбец длины 3 по модулю m.
-        """
-        v = [0.0] * 3
-        for i in range(3):
-            x = cls._mult_mod_m(A[i][0], s[0], 0.0, m)
-            x = cls._mult_mod_m(A[i][1], s[1], x, m)
-            x = cls._mult_mod_m(A[i][2], s[2], x, m)
-            v[i] = x
-        return v
-
-    @classmethod
-    def _mat_mat_mod_m(
-        cls, A: List[List[float]], B: List[List[float]], m: float
-    ) -> List[List[float]]:
-        """
-        Перемножение двух матриц 3x3 по модулю m.
-        """
-        C = [[0.0] * 3 for _ in range(3)]
-        for i in range(3):
-            for j in range(3):
-                v = 0.0
-                for k in range(3):
-                    v = cls._mult_mod_m(A[i][k], B[k][j], v, m)
-                C[i][j] = v
-        return C
-
-    @classmethod
-    def _power_of_two_matrix(
-        cls, n: int
-    ) -> Tuple[List[List[float]], List[List[float]]]:
-        """
-        Получение предвычисленных матриц перехода для сдвига на 2^n шагов.
-        """
-        return cls._cache_A1[n - 1], cls._cache_A2[n - 1]
-
-    def _advance_nth_by(self, nth: int, by: int, state: List[float]) -> None:
-        """
-        Сдвиг вектора состояния state вперед на nth * (2^by) шагов.
-        """
-        for i in range(64):
-            nbit = 63 - i
-            bit = (int(nth) >> nbit) & 1
-            if bit:
-                matrix1, matrix2 = self._power_of_two_matrix(by + nbit)
-                s1 = self._mat_vec_mod_m(matrix1, state[0:3], self.m1)
-                s2 = self._mat_vec_mod_m(matrix2, state[3:6], self.m2)
-                state[0:3] = s1
-                state[3:6] = s2
+        diff = x_next - y_next
+        if diff <= 0:
+            diff += self._M1
+        return diff * self._NORM
 
 
 class PhiloxStream:
