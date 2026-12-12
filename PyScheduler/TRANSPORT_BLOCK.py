@@ -1,65 +1,124 @@
-"""
-#------------------------------------------------------------------------------
-# Модуль: TRANSPORT_BLOCK - Транспортный блок для сети LTE
-#------------------------------------------------------------------------------
-# Описание:
-# Предоставляет структуру TransportBlock для хранения параметров передачи
-# конкретному пользовательскому устройству (UE): индекса MCS, числа выделенных
-# PRB, размера TBS в битах, содержимого буфера и полей для будущей поддержки HARQ.
-# Расчёт размера транспортного блока делегируется модулю AMC.
-#
-# Версия: 1.0.0
-# Дата последнего изменения: 2026-11-08
-#
-# Зависимости:
-# - AMC.py (проверка входных параметров и табличный расчёт TBS)
-# - dataclasses (структура TransportBlock и отдельный список buffer для каждого TB)
-# Опосредованные зависимости:
-# - GLOBALS.py (таблицы MCS -> I_TBS и TBS_TABLE, используемые модулем AMC)
-#
-# Основные компоненты:
-# - TransportBlock: контейнер параметров и содержимого транспортного блока.
-# - ue_id: идентификатор получателя.
-# - mcs, rb, tbs: индекс MCS, число PRB и размер блока в битах.
-# - buffer: список содержимого блока; автоматически из очередей не заполняется.
-# - ndi, rv, harq_id: поля для интеграции с будущим механизмом HARQ.
-# - determination_of_size_TB: пересчёт и сохранение tbs через AMC.get_tbs_bits.
-#
-# Текущее состояние v1.0.0:
-# - TransportBlock размещён в отдельном модуле и доступен также через импорт
-#   из SCHEDULER.py для совместимости.
-# - Размер TB определяется по MCS 0..28 и числу PRB 1..110.
-# - Неверные типы и диапазоны параметров расчёта отклоняются модулем AMC;
-#   при ошибке прежнее значение tbs сохраняется.
-# - Пересчёт размера не изменяет buffer и поля HARQ.
-#
-# Ограничения и дальнейшее развитие:
-# - Создание объекта само по себе не рассчитывает tbs и не проверяет все поля;
-#   для пересчёта необходимо вызвать determination_of_size_TB().
-# - Формирование TB в рабочем цикле планировщика, наполнение из BufferManager
-#   и согласование битового TBS с байтовыми грантами ещё не подключены.
-# - ACK/NACK, переключение NDI/RV и повторные передачи не реализованы.
-#------------------------------------------------------------------------------
-"""
+"""План DL-транспортного блока, табличный размер и снимок сегментов."""
 
 from dataclasses import dataclass, field
+from typing import Sequence
+
 import AMC
-from TRAFFIC_MODEL import Packet
+from GLOBALS import BITS_PER_BYTE
+from TRAFFIC_MODEL import Packet, QCI
+
+
+@dataclass(frozen=True)
+class PacketSnapshot:
+    """Неизменяемые метаданные пакета или сегмента после списания из очереди."""
+
+    size: int
+    ue_id: int
+    creation_time: int
+    qci: QCI | None
+    priority: int
+    ttl_ms: int
+    deadline: float | None
+    is_fragment: bool
+    bearer_id: int | None
+    lcid: int | None
+
+    @classmethod
+    def from_packet(cls, packet: Packet, lcid: int | None) -> "PacketSnapshot":
+        """Скопировать поля Packet и записать LCID очереди выдачи."""
+        return cls(**packet.to_dict(), lcid=lcid)
+
 
 @dataclass(frozen=True)
 class TransportBlock:
+    """Транспортный блок с TBS в битах и числом частотных PRB в rb.
+
+    В пути DlBufferProcessor buffer содержит кортеж PacketSnapshot.
+    Совместимый конструктор без метаданных TTI сохраняет переданную
+    последовательность как есть. ndi, rv и harq_id зарезервированы
+    для интеграции HARQ.
+    """
+
     ue_id: int
     tbs: int = field(init=False)
     mcs: int
     rb: int
-    buffer: list[Packet] = field(default_factory=list)
+    buffer: Sequence[Packet | PacketSnapshot] = field(default_factory=list)
     ndi: int = 1
     rv: int = 0
     harq_id: int = 0
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "tbs",
-            AMC.get_tbs_bits(self.mcs, self.rb)
-        )        
+    tti: int | None = field(default=None, kw_only=True)
+    prb_indices: tuple[int, ...] = field(default=(), kw_only=True)
+    overhead_bytes: int = field(default=0, kw_only=True)
 
+    def __post_init__(self) -> None:
+        """Вычислить TBS и проверить метаданные блока с расширенными полями.
+
+        При вызове без TTI, индексов PRB и overhead проверяются MCS и rb.
+        Для расширенного вызова проверяются уникальность и число переданных
+        индексов PRB, размер overhead, размеры и получатели сегментов, а
+        также вместимость блока.
+        """
+        tbs = AMC.get_tbs_bits(self.mcs, self.rb)
+        object.__setattr__(self, "tbs", tbs)
+        # Старый конструктор проверял только MCS и число PRB.
+        if self.tti is None and not self.prb_indices and self.overhead_bytes == 0:
+            return
+        if self.prb_indices and (
+            len(self.prb_indices) != self.rb or len(set(self.prb_indices)) != self.rb
+        ):
+            raise ValueError("Список PRB должен содержать rb уникальных индексов")
+        if type(self.overhead_bytes) is not int or self.overhead_bytes < 0:
+            raise ValueError("Overhead должен быть неотрицательным целым числом байт")
+        if any(
+            type(packet.size) is not int or packet.size <= 0 or packet.ue_id != self.ue_id
+            for packet in self.buffer
+        ):
+            raise ValueError("Некорректный размер или получатель пакета TB")
+        if self.padding_bytes < 0:
+            raise ValueError("Payload и overhead превышают TBS")
+
+    @property
+    def tb_id(self) -> tuple[int, int] | None:
+        """Вернуть пару (TTI, UE ID) или None для блока без TTI."""
+        return (self.tti, self.ue_id) if self.tti is not None else None
+
+    @property
+    def payload_bytes(self) -> int:
+        """Суммировать размеры пакетов или сегментов в байтах."""
+        return sum(packet.size for packet in self.buffer)
+
+    @property
+    def padding_bytes(self) -> int:
+        """Вернуть остаток целых байт TBS после вычета payload и overhead."""
+        return self.tbs // BITS_PER_BYTE - self.overhead_bytes - self.payload_bytes
+
+
+@dataclass(frozen=True)
+class TbPlan:
+    """Снимок назначения и бюджета TB, подготовленный до списания очередей."""
+
+    tti: int
+    ue_id: int
+    prb_indices: tuple[int, ...]
+    mcs: int
+    tbs_bits: int
+
+    @property
+    def payload_budget_bytes(self) -> int:
+        """Вернуть число целых байт TBS при нулевом модельном overhead."""
+        return self.tbs_bits // BITS_PER_BYTE
+
+    def build(self, packets: tuple[PacketSnapshot, ...]) -> TransportBlock:
+        """Собрать TB из снимков и сверить рассчитанный TBS с TBS плана."""
+        block = TransportBlock(
+            self.ue_id,
+            self.mcs,
+            len(self.prb_indices),
+            buffer=packets,
+            tti=self.tti,
+            prb_indices=self.prb_indices,
+        )
+        if block.tbs != self.tbs_bits:
+            raise ValueError("TBS плана и транспортного блока расходятся")
+        return block

@@ -1,50 +1,14 @@
-"""
-#------------------------------------------------------------------------------
-# Модуль: AMC - Адаптивная модуляция и кодирование для сети LTE
-#------------------------------------------------------------------------------
-# Описание:
-# Предоставляет выбор индекса MCS по CQI, расчёт ёмкости ресурсного блока
-# и табличный расчёт размера транспортного блока (TBS) в битах.
-# Содержит совместимую политику выбора MCS по широкополосному CQI (WB-CQI)
-# и интерфейс для подключения других политик выбора MCS.
-#
-# Версия: 1.0.2
-# Дата последнего изменения: 2026-11-08
-#
-# Зависимости:
-# - GLOBALS.py (таблица TBS_TABLE и соответствие MCS -> I_TBS)
-# - dataclasses, typing (структуры конфигурации и контракт политики MCS)
-# Опосредованные зависимости:
-# - SCHEDULER.py (состояние PDCCH и данные для legacy-статистики при передаче
-#   экземпляра планировщика в конструктор; прямого импорта Scheduler нет)
-#
-# Основные компоненты:
-# - AdaptiveModulationAndCoding: совместимый API расчёта ёмкости и статистики.
-# - AmcConfig: неизменяемая конфигурация числа управляющих OFDM-символов.
-# - McsSelectionInput: входные данные политики MCS, включая WB/SB-CQI
-#   и сведения о выделенных PRB.
-# - McsSelectionPolicy, LegacyWbMcsPolicy: контракт и стандартная WB-политика.
-# - get_tbs_bits: проверка MCS/числа PRB и выбор размера TB из таблицы.
-#
-# Текущее состояние v1.0.2:
-# - Класс AMC вынесен из SCHEDULER.py; прежний импорт через Scheduler сохранён.
-# - Планировщики обращаются к расчёту ёмкости через интерфейс AmcView
-#   и адаптер LegacyAmcView, определённые в SCHEDULER.py.
-# - GET_BITS_PER_RB проверяет CQI 1..15 и учитывает управляющие символы и антенные порты.
-# - Явный AmcConfig имеет приоритет; без него используется текущий PCFICH
-#   планировщика либо значение 2 при работе без планировщика.
-# - get_stats учитывает сохранённую ёмкость назначения, включая расчёт по SB-CQI.
-# - Выбор MCS и табличный расчёт TBS разделены; TransportBlock использует
-#   get_tbs_bits без дублирования таблиц и проверок входных параметров.
-#
-# Ограничения и дальнейшее развитие:
-# - Рабочий бюджет передачи планировщиков пока рассчитывается по формуле
-#   GET_BITS_PER_RB, а не по таблице TBS.
-# - Новый select_mcs ещё не вызывается планировщиками. Стандартная политика
-#   использует только WB-CQI; политика агрегации SB-CQI не реализована.
-# - Legacy-преобразование CQI -> MCS является правилом данного проекта.
-# - Формула ёмкости использует 7 OFDM-символов на слот; выбор CP не реализован.
-#------------------------------------------------------------------------------
+"""Адаптивная модуляция и кодирование для DL LTE.
+
+Планировщик использует GET_BITS_PER_RB для предварительной оценки
+ресурсов. После выделения PRB DlBufferProcessor выбирает MCS через
+AMC и ограничивает извлечение данных табличным TBS. По умолчанию MCS
+выбирается по WB-CQI. Входные данные политики также содержат SB-CQI,
+выделенные PRB и отображение PRB в поддиапазоны.
+
+SCHEDULER сохраняет совместимый импорт AdaptiveModulationAndCoding.
+Вычисления доступны без Scheduler. Для отчёта за TTI используются
+данные привязанного Scheduler.
 """
 
 from dataclasses import dataclass
@@ -71,15 +35,15 @@ def is_valid_cqi(cqi: object) -> bool:
 
 
 def get_tbs_bits(mcs: int, rb: int) -> int:
-    """
-    Рассчитывает размер транспортного блока (TBS) в битах
-    на основе индекса MCS и количества ресурсных блоков (PRB).
+    """Вернуть TBS в битах по GLOBALS.mcs_to_itbs и GLOBALS.TBS_TABLE.
 
     Args:
-        mcs (int): Индекс схемы модуляции и кодирования (MCS).
-            Допустимые значения: от 0 до 28.
-        rb (int): Количество физических ресурсных блоков (PRB).
-            Допустимые значения: от 1 до размера строки таблицы TBS.
+        mcs: Целый индекс MCS от 0 до 28.
+        rb: Целое число PRB от 1 до длины выбранной строки таблицы.
+
+    Raises:
+        ValueError: Индекс MCS или число PRB имеет недопустимый тип
+            либо находится вне допустимого диапазона.
     """
     if type(mcs) is not int or not 0 <= mcs <= 28:
         raise ValueError("MCS должен быть целым числом от 0 до 28")
@@ -90,7 +54,11 @@ def get_tbs_bits(mcs: int, rb: int) -> int:
 
 
 def legacy_mcs_selection(cqi: int) -> int:
-    """Определение эффективности для унаследованных проектов, а не универсальное правило преобразования CQI в MCS для LTE."""
+    """Выбрать MCS по спектральной эффективности WB-CQI в диапазоне 0–15.
+
+    Выбирается наибольший MCS с эффективностью не выше эффективности CQI.
+    Значение CQI=0 сопоставляется с MCS=0 для совместимости API.
+    """
     if not (0 <= cqi <= 15):
         raise ValueError(f"CQI must be in [0..15] = {cqi}")
     efficiency = SPECTRAL_EFFICIENCY_FOR_CQI[cqi]
@@ -102,16 +70,17 @@ def legacy_mcs_selection(cqi: int) -> int:
 
 @dataclass(frozen=True)
 class AmcConfig:
+    """Настройка числа управляющих OFDM-символов для GET_BITS_PER_RB."""
     control_symbols: int = 2
     def __post_init__(self):
-        """
-        Проверяет тип и общий диапазон числа управляющих OFDM-символов.
-            Допускает только int от 1 до 4 включительно, исключая bool.
-            Совместимость значения с полосой проверяется внешним кодом.
+        """Проверить, что control_symbols имеет тип int и лежит в диапазоне 1–4.
+
+        Полосу знает PDCCHManager, который отдельно проверяет допустимое
+        для неё число символов. Согласованность с активным PDCCH находится вне
+        ответственности AmcConfig.
 
         Raises:
-            ValueError: Если control_symbols имеет недопустимый тип 
-            или находится вне диапазона 1–4.
+            ValueError: Недопустимый тип или число управляющих символов.
         """
         if type(self.control_symbols) is not int or not 1 <= self.control_symbols <= 4:
             raise ValueError("control_symbols должно быть целым числов в интервале [1..4]")
@@ -119,10 +88,12 @@ class AmcConfig:
 
 @dataclass(frozen=True)
 class McsSelectionInput:
-    """
-    Значения для одного выделения; пары PRB-поддиапазон указаны явно.
-    Все коллекции представляют собой кортежи, а не ссылки на планировщик или карты CQI в реальном времени.
-    Политика выделения SB должна определять правила агрегирования и отчета об отсутствии данных.
+    """Снимок входных данных для выбора одного MCS на назначение.
+
+    wb_cqi — широкополосное значение, sb_cqi — кортеж по поддиапазонам,
+    allocated_prbs — фактические частотные индексы PRB, prb_to_subband —
+    пары (индекс PRB, индекс поддиапазона). Интерпретацию SB-CQI и
+    обработку пропусков определяет политика выбора MCS.
     """
     wb_cqi: int
     sb_cqi: tuple[int, ...] = ()
@@ -131,7 +102,8 @@ class McsSelectionInput:
 
 
 class McsSelectionPolicy(Protocol):
-    def select_mcs(self, context: McsSelectionInput) -> int: 
+    """Контракт выбора индекса MCS для одного назначения."""
+    def select_mcs(self, context: McsSelectionInput) -> int:
         """
         Выбрать индекс MCS по данным контекста передачи.
 
@@ -144,6 +116,7 @@ class McsSelectionPolicy(Protocol):
         ...
 
 class LegacyWbMcsPolicy:
+    """Legacy политика проекта на основе спектральной эффективности WB-CQI."""
     def select_mcs(self, context: McsSelectionInput) -> int:
         """
         Выбрать MCS по WB-CQI согласно унаследованной политике проекта.
@@ -165,16 +138,13 @@ class LegacyWbMcsPolicy:
 
 
 class AdaptiveModulationAndCoding:
-    """
-    Класс для преобразования CQI в MCS и расчета бит на ресурсный блок.
-    """
+    """Выбирает MCS, оценивает ёмкость PRB и формирует отчёт по DL."""
     
     def get_mcs_from_cqi(self, cqi: int) -> int:
-        """
-        Совместимый интерфейс legacy-политики выбора MCS проекта.
- 
-        Берёт спектральную эффективность для CQI и ищет наибольший MCS,
-        спектральная эффективность которого не превышает её.
+        """Вернуть MCS по штатному WB-правилу для CQI от 0 до 15.
+
+        Совместимый вызов напрямую использует legacy_mcs_selection.
+        Настраиваемая политика применяется в select_mcs().
         """
         return legacy_mcs_selection(cqi)
 
@@ -199,6 +169,12 @@ class AdaptiveModulationAndCoding:
 
     def __init__(self, scheduler=None, *, config: AmcConfig | None = None,
                  mcs_policy: McsSelectionPolicy | None = None):
+        """Создать AMC с необязательным источником статистики.
+
+        scheduler задаёт источник статистики и PCFICH по умолчанию.
+        Явный config задаёт число символов для формульной оценки.
+        mcs_policy задаёт выбор MCS, по умолчанию берётся LegacyWbMcsPolicy.
+        """
         if config is not None and not isinstance(config, AmcConfig):
             raise TypeError("config must be AmcConfig")
         self.scheduler = scheduler
@@ -206,15 +182,34 @@ class AdaptiveModulationAndCoding:
         self.mcs_policy = mcs_policy if mcs_policy is not None else LegacyWbMcsPolicy()
 
     def select_mcs(self, context: McsSelectionInput) -> int:
-        """API с поддержкой распределения ресурсов (allocation-aware API); существующие механизмы планирования остаются в статусе «устаревших» (legacy)"""
+        """Вызвать настроенную политику и вернуть целый индекс MCS от 0 до 28.
+
+        ValueError возникает, если результат политики имеет неверный тип
+        или выходит за допустимый диапазон.
+        """
         mcs = self.mcs_policy.select_mcs(context)
         if type(mcs) is not int or not 0 <= mcs <= 28:
             raise ValueError("MCS policy must return an integer in [0..28]")
         return mcs
 
-    def GET_BITS_PER_RB(self, cqi: int, n_ports: int = 1) -> int:
+    def select_mcs_and_tbs(self, context: McsSelectionInput) -> tuple[int, int]:
+        """Вернуть пару (MCS, TBS в битах) для окончательного DL-назначения.
+
+        Требуется WB-CQI от 1 до 15 и число PRB в пределах строки TBS_TABLE.
+        MCS выбирается один раз для всего назначения.
         """
-        Рассчитать количество бит на ресурсный блок (RB) для заданного CQI.
+        if not is_valid_cqi(context.wb_cqi):
+            raise ValueError("Для новой DL-передачи требуется WB-CQI от 1 до 15")
+        mcs = self.select_mcs(context)
+        return mcs, get_tbs_bits(mcs, len(context.allocated_prbs))
+
+    def GET_BITS_PER_RB(self, cqi: int, n_ports: int = 1) -> int:
+        """Оценить число бит на частотный PRB за TTI по CQI от 1 до 15.
+
+        Формула использует CQI_TO_MCS, число антенных портов для CRS и число
+        управляющих символов из config, текущего PDCCH или значение 2 для
+        автономного AMC. Планировщик использует оценку при отборе UE и
+        распределении ресурсов. Окончательный бюджет извлечения задаёт TBS.
         """
         if not is_valid_cqi(cqi):
             raise ValueError(f"Invalid CQI {cqi}. Must be 1-15.")
@@ -233,21 +228,17 @@ class AdaptiveModulationAndCoding:
         return int(re_per_rb_tti * modulation * code_rate)
 
     # @sherokiddo: "Добавить зависимость от CP"
-    # Legacy formula remains in use. Table sizing is separately available as
-    # get_tbs_bits(mcs, rb); activating it in scheduling is a separate change.
 
     def get_stats(self) -> Dict:
-        """
-        Получить статистику AMC за последний TTI из кэша scheduler.
-        Рассчитывает throughput на основе _last_allocation и _last_users.
-        Вызывается StatsManager.
+        """Вернуть сохранённые DL-метрики последнего TTI для StatsManager.
 
-        Returns:
-            Dict: {
-                "total_throughput": float,     # Общий throughput в bps
-                "avg_bits_per_rb": float,      # Средние биты на RB
-                "ue_throughputs": Dict         # UEID -> throughput (bps)
-            }
+        Ёмкость берётся из актуального batch, а при его отсутствии — из
+        сохранённой ёмкости назначения или оценки по WB-CQI. Фактически
+        переданные биты и throughput (бит/с на UE) берутся из статистики UE.
+        dl_throughput_sum_kbps выражен в кбит/с, dl_bits_per_rb_avg — в
+        переданных битах на выделенный PRB. Отчёт также включает CQI, SINR
+        и число выделенных PRB. До первого завершённого TTI или без
+        Scheduler возвращаются нулевые агрегаты и пустые карты.
         """
         users = getattr(self.scheduler, '_last_users', None)
         if users is None:
@@ -267,9 +258,12 @@ class AdaptiveModulationAndCoding:
 
         allocation = self.scheduler._last_allocation
         cap_map = getattr(self.scheduler, '_last_ue_capacity_bits', {})
+        batch = getattr(self.scheduler, "last_dl_batch", None)
+        if batch is not None and batch.tti != self.scheduler._last_tti:
+            batch = None
 
         total_throughput_bps    = 0.0
-        total_capacity_bits     = 0
+        total_capacity_bits     = batch.capacity_bits if batch is not None else 0
         total_transmitted_bits  = 0
         total_allocated_rbs     = 0
 
@@ -310,7 +304,7 @@ class AdaptiveModulationAndCoding:
             allocated_rbs = len(allocation.get(ue_id, []))
             ue_rb_allocated[ue_id] = allocated_rbs
             
-            if allocated_rbs > 0:
+            if batch is None and allocated_rbs > 0:
                 if ue_id in cap_map:
                     total_capacity_bits += cap_map[ue_id]
                 elif is_valid_cqi(cqi):

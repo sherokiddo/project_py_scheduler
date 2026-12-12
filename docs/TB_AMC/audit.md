@@ -1,12 +1,15 @@
 # Ревизия AMC и точек расширения HARQ
 
+> Исторический материал. Текущая реализация описана в [спецификации AMC](specs/SPEC-FEAT-AMC-002.md) и [спецификации TB](specs/SPEC-FEAT-TB-002.md).
+
+
 >Ответственный:  Тимур
 > Состояние: описан 
 > Проверено по коду: `dev@`ae9db40 | Обновлено: `2026-10-16`
 
 Область ревизии: `AdaptiveModulationAndCoding`, поля HARQ в `SchedulingGrant` и их взаимодействие с `SchedulerInterface`.
-Основной источник: [SCHEDULER.py](../PyScheduler/SCHEDULER.py).
-Связанный источник: [GLOBALS.py](../PyScheduler/GLOBALS.py).
+Основной источник: [SCHEDULER.py](../../PyScheduler/SCHEDULER.py).
+Связанный источник: [GLOBALS.py](../../PyScheduler/GLOBALS.py).
 
 ## 1. Реестр наблюдений
 
