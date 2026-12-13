@@ -12,6 +12,7 @@ SCHEDULER сохраняет совместимый импорт AdaptiveModulat
 """
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Dict, Protocol
 import GLOBALS
 
@@ -29,13 +30,22 @@ SPECTRAL_EFFICIENCY_FOR_MCS = [
     4.52, 4.82, 5.12, 5.33, 5.55, 0, 0, 0,
 ]
 
+
+def is_integer(value: object) -> bool:
+    """Принять целые числа Python и NumPy, исключая логические значения."""
+    return isinstance(value, Integral) and not isinstance(value, bool)
+
+
 def is_valid_cqi(cqi: object) -> bool:
     """Проверить, что CQI — целое число (не bool) в диапазоне 1..15."""
-    return isinstance(cqi, int) and not isinstance(cqi, bool) and 1 <= cqi <= 15
+    return is_integer(cqi) and 1 <= int(cqi) <= 15
 
 
 def get_tbs_bits(mcs: int, rb: int) -> int:
     """Вернуть TBS в битах по GLOBALS.mcs_to_itbs и GLOBALS.TBS_TABLE.
+
+    MCS и число PRB принимаются как целые Python или NumPy. Перед
+    индексированием таблицы значения приводятся к int.
 
     Args:
         mcs: Целый индекс MCS от 0 до 28.
@@ -45,12 +55,12 @@ def get_tbs_bits(mcs: int, rb: int) -> int:
         ValueError: Индекс MCS или число PRB имеет недопустимый тип
             либо находится вне допустимого диапазона.
     """
-    if type(mcs) is not int or not 0 <= mcs <= 28:
+    if not is_integer(mcs) or not 0 <= mcs <= 28:
         raise ValueError("MCS должен быть целым числом от 0 до 28")
-    row = GLOBALS.TBS_TABLE[GLOBALS.mcs_to_itbs[mcs]]
-    if type(rb) is not int or not 1 <= rb <= len(row):
+    row = GLOBALS.TBS_TABLE[GLOBALS.mcs_to_itbs[int(mcs)]]
+    if not is_integer(rb) or not 1 <= rb <= len(row):
         raise ValueError(f"Число PRB должно быть целым числом от 1 до {len(row)}")
-    return row[rb - 1]
+    return row[int(rb) - 1]
 
 
 def legacy_mcs_selection(cqi: int) -> int:
@@ -59,9 +69,9 @@ def legacy_mcs_selection(cqi: int) -> int:
     Выбирается наибольший MCS с эффективностью не выше эффективности CQI.
     Значение CQI=0 сопоставляется с MCS=0 для совместимости API.
     """
-    if not (0 <= cqi <= 15):
+    if not is_integer(cqi) or not 0 <= cqi <= 15:
         raise ValueError(f"CQI must be in [0..15] = {cqi}")
-    efficiency = SPECTRAL_EFFICIENCY_FOR_CQI[cqi]
+    efficiency = SPECTRAL_EFFICIENCY_FOR_CQI[int(cqi)]
     mcs = 0
     while mcs < 28 and SPECTRAL_EFFICIENCY_FOR_MCS[mcs + 1] <= efficiency:
         mcs += 1
@@ -73,7 +83,7 @@ class AmcConfig:
     """Настройка числа управляющих OFDM-символов для GET_BITS_PER_RB."""
     control_symbols: int = 2
     def __post_init__(self):
-        """Проверить, что control_symbols имеет тип int и лежит в диапазоне 1–4.
+        """Проверить диапазон 1–4 и сохранить число символов как Python int.
 
         Полосу знает PDCCHManager, который отдельно проверяет допустимое
         для неё число символов. Согласованность с активным PDCCH находится вне
@@ -82,8 +92,9 @@ class AmcConfig:
         Raises:
             ValueError: Недопустимый тип или число управляющих символов.
         """
-        if type(self.control_symbols) is not int or not 1 <= self.control_symbols <= 4:
-            raise ValueError("control_symbols должно быть целым числов в интервале [1..4]")
+        if not is_integer(self.control_symbols) or not 1 <= self.control_symbols <= 4:
+            raise ValueError("control_symbols должно быть целым числом в интервале [1..4]")
+        object.__setattr__(self, "control_symbols", int(self.control_symbols))
 
 
 @dataclass(frozen=True)
@@ -116,7 +127,7 @@ class McsSelectionPolicy(Protocol):
         ...
 
 class LegacyWbMcsPolicy:
-    """Legacy политика проекта на основе спектральной эффективности WB-CQI."""
+    """Штатная политика проекта на основе спектральной эффективности WB-CQI."""
     def select_mcs(self, context: McsSelectionInput) -> int:
         """
         Выбрать MCS по WB-CQI согласно унаследованной политике проекта.
@@ -132,7 +143,7 @@ class LegacyWbMcsPolicy:
             int: Индекс MCS в диапазоне 0..28.
 
         Raises:
-            ValueError: Если WB-CQI находится вне диапазона 0..15.
+            ValueError: Если WB-CQI имеет неверный тип или выходит за пределы 0–15.
         """
         return legacy_mcs_selection(context.wb_cqi)
 
@@ -188,9 +199,9 @@ class AdaptiveModulationAndCoding:
         или выходит за допустимый диапазон.
         """
         mcs = self.mcs_policy.select_mcs(context)
-        if type(mcs) is not int or not 0 <= mcs <= 28:
+        if not is_integer(mcs) or not 0 <= mcs <= 28:
             raise ValueError("MCS policy must return an integer in [0..28]")
-        return mcs
+        return int(mcs)
 
     def select_mcs_and_tbs(self, context: McsSelectionInput) -> tuple[int, int]:
         """Вернуть пару (MCS, TBS в битах) для окончательного DL-назначения.

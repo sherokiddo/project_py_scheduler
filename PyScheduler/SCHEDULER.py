@@ -118,7 +118,7 @@
 """
 
 import GLOBALS
-from AMC import AdaptiveModulationAndCoding, McsSelectionInput, is_valid_cqi as _is_valid_cqi
+from AMC import AdaptiveModulationAndCoding, McsSelectionInput, is_integer, is_valid_cqi as _is_valid_cqi
 from DL_BUFFER_PROCESSOR import DlBufferProcessor
 from TRANSPORT_BLOCK import TransportBlock
 import time
@@ -381,6 +381,7 @@ class SchedulerInterface:
         self.last_ue_transmitted_bits = {}
         self._last_ue_capacity_bits: Dict[int, int] = {}
         self.last_dl_batch = None
+        self._lc_offsets: Dict[int, int] = {}
         buffers = bs.buffer_manager
         self._dl_processor = DlBufferProcessor(
             buffers,
@@ -408,22 +409,35 @@ class SchedulerInterface:
             print(f"[SCHEDULER] Initialized {self.__class__.__name__}")
 
     def schedule(self, tti: int, users: List[Dict]) -> Dict:
-        """
-        Основной оркестратор этапов планирования ресурсов
-        Этапы:
-        1. Фильтрация UE
-        2. Active window update - обновление скользящего окна
-        3. Priority calculation - расчет приоритетов
-        4. PList formation - выбор Priority UE
-        5. PDCCH allocation - выделение управляющих ресурсов
-        6. PDSCH allocation - распределение RBG
-        7. Обработка буферов через DlBufferProcessor после назначения PDSCH.
-           Сформированные блоки возвращаются в поле transport_blocks.
-           Если передач не было, поле содержит пустой кортеж.
-        8. Result formation - формирование результата и статс
+        """Распределить DL-ресурсы и обработать очереди за один TTI.
 
-        3, 6 реализуются в конкретных планировщиках
+        Номер TTI должен быть неотрицательным целым числом и строго возрастать.
+        Повторный или более ранний TTI вызывает ValueError до сброса отчёта
+        и изменения CCE. При смене менеджера очередей обработчик получает
+        актуальные очереди и отображение LCID до отбора UE.
+
+        После отбора UE, расчёта приоритетов и назначения PDCCH и PDSCH
+        метод вызывает _process_buffers() и обновляет статистику. Если
+        назначений нет, _complete_empty_dl_tti() учитывает нулевую передачу.
+
+        Returns:
+            Словарь с allocation, statistics, bitmap, pdcch_stats и кортежем
+            transport_blocks. При отсутствии данных кортеж пуст.
         """
+        if not is_integer(tti) or tti < 0:
+            raise ValueError("TTI должен быть неотрицательным целым числом")
+        tti = int(tti)
+        if tti <= self._last_tti:
+            raise ValueError(f"TTI {tti} уже обработан или был начат")
+
+        bs = self.lte_grid.bs
+        buffers = bs.buffer_manager
+        if buffers is not self._dl_processor.buffers:
+            lcid_for_bearer = None if bs.use_simple_buffer else buffers._get_lcid_from_bearer_id
+            self._dl_processor.buffers = buffers
+            self._dl_processor.lcid_for_bearer = lcid_for_bearer
+            self._lc_offsets.clear()
+
         t_sch_start = time.perf_counter()
         self._last_tti = tti
         self.last_dl_batch = None
@@ -601,6 +615,7 @@ class SchedulerInterface:
             cqi = user.get('cqi', 0)
 
             if _is_valid_cqi(cqi):
+                cqi = int(cqi)
                 if ueid not in self.cqi_map:
                     self.cqi_map[ueid] = CQIMap(
                         wb_cqi=cqi,
@@ -617,7 +632,7 @@ class SchedulerInterface:
                 sb_cqi_list = user.get('sbb_cqi')
                 if isinstance(sb_cqi_list, list) and sb_cqi_list:
                     self.cqi_map[ueid].sb_cqi = [
-                        val if _is_valid_cqi(val) else 0 for val in sb_cqi_list
+                        int(val) if _is_valid_cqi(val) else 0 for val in sb_cqi_list
                     ]
                     self.cqi_map[ueid].last_sb_update = tti
                 else:
@@ -853,26 +868,23 @@ class SchedulerInterface:
         return ues_with_pdcch
 
     def _logical_channel_multiplexing(self, tb_size: int, buffer_status_list: List) -> List[SchedulingGrant]:
-        """
-        Мультиплексирование логических каналов  в пределах одного транспортного 
-        блока. В режиме Simple Buffer весь размер транспортного блока выделяется 
-        единственному буферу UE. В режиме Layered Buffer предполагается 
-        распределение TB между несколькими логическими каналами.
-        
-        Args:
-            tb_size (int): Размер транспортного блока (байты).
-            buffer_status_list (List): Список состояний буферов UE.
+        """Распределить бюджет payload в байтах между очередями одного UE.
 
-        Raises:
-            ValueError: Если количество полученных BufferStatus'ов в режиме
-                Simple Buffer не равно 1, список полученных BufferStatus'ов в режиме
-                Layered Buffer пуст или значения UE ID у полученных BufferStatus'ов 
-                в режиме Layered Buffer отличаются.
+        Simple Buffer получает один грант на весь бюджет. В Layered Buffer
+        каждому непустому LC выделяется целая часть равной доли бюджета.
+        Если байтов меньше, чем непустых LC, очередные каналы получают по
+        одному байту. Позиция следующего канала сохраняется отдельно для UE.
+
+        Args:
+            tb_size: Бюджет полезной нагрузки в байтах.
+            buffer_status_list: Состояния очередей одного UE.
 
         Returns:
-            List[SchedulingGrant]: Список грантов, определяющих количество байт,
-                для каждого логического канала UE.
+            Список SchedulingGrant с лимитами выдачи по каналам.
 
+        Raises:
+            ValueError: Число статусов не соответствует режиму буфера
+                или статусы Layered Buffer относятся к разным UE.
         """
         # Simple buffer mode
         if self.lte_grid.bs.use_simple_buffer:
@@ -902,26 +914,23 @@ class SchedulerInterface:
                     "The UE ID in all buffer statuses must be the same"
                 )
             
-            # Просто делим транспортный блок на равные части между всеми активными LC.
-            # Несправедливая стратегия, т.к. LC с малым количеством данных получает такой же
-            # объём транспортного блока, что и LC с большим количеством данных.
-            active_lcs = sum(1 for status in buffer_status_list if status.buffer_size > 0)
-            if active_lcs == 0:
+            active = [status for status in buffer_status_list if status.buffer_size > 0]
+            if not active or tb_size == 0:
                 return []
-            num_bytes_per_lc = tb_size // active_lcs
 
-            grants = []
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size > 0:
-                    grant = SchedulingGrant(
-                        ue_id=buffer_status.ue_id,
-                        num_bytes=num_bytes_per_lc,
-                        lcid=buffer_status.lcid,
-                    )
+            # При нехватке байт продолжаем со следующего LC этого UE.
+            num_bytes_per_lc = tb_size // len(active)
+            if num_bytes_per_lc == 0:
+                ue_id = active[0].ue_id
+                start = self._lc_offsets.get(ue_id, 0) % len(active)
+                self._lc_offsets[ue_id] = (start + tb_size) % len(active)
+                active = (active[start:] + active[:start])[:tb_size]
+                num_bytes_per_lc = 1
 
-                    grants.append(grant)
-
-            return grants
+            return [
+                SchedulingGrant(ue_id=status.ue_id, num_bytes=num_bytes_per_lc, lcid=status.lcid)
+                for status in active
+            ]
                 
     def _process_buffers(self, tti: int, users: List[Dict], allocation: Dict) -> None:
         """Обработать очереди по окончательному PDSCH-назначению текущего TTI.
@@ -969,23 +978,12 @@ class SchedulerInterface:
 
     def _build_result(self, allocation: Dict, users: List[Dict],
                      eligible_ues: List[Dict], tti: int) -> Dict:
-        """
-        Формирование финального результата планирования.
+        """Собрать результат планирования после обработки DL-очередей.
 
-        Результат содержит:
-        - allocation: Карта распределения ресурсов (UE_ID -> List[freq_idx])
-        - statistics: Throughput статистика для всех UE
-        - bitmap: Визуализация ресурсной сетки для eligible UE
-        - pdcch_stats: Статистика использования PDCCH
-
-        Args:
-            allocation: Allocation map (UE_ID -> List[freq_idx])
-            users: Список всех UE
-            eligible_ues: Список eligible UE (для bitmap generation)
-            tti: Текущий TTI
-
-        Returns:
-            Dict с ключами: allocation, statistics, bitmap, pdcch_stats
+        allocation содержит назначенные PRB, bitmap — карты допущенных UE,
+        pdcch_stats — данные PDCCH. Поле statistics сохраняется для
+        совместимости и содержит пустой словарь. В transport_blocks входят
+        блоки текущего TTI с положительной полезной нагрузкой.
         """
         bitmap = {
             user['UE_ID']: self.lte_grid.GENERATE_BITMAP(tti, user['UE_ID'])
@@ -1013,24 +1011,24 @@ class SchedulerInterface:
         """Хук обработки полного отказа PDCCH для всех UE в TTI."""
 
     def _complete_empty_dl_tti(self, users: List[Dict], *, preserve_pdcch_blocked: bool = False) -> Dict:
-        """Учесть нулевую передачу для UE и вернуть результат с пустым кортежем TB."""
+        """Завершить TTI без назначений и учесть нулевую передачу.
+
+        EWMA обновляется намеренно один раз за прошедший TTI для каждого
+        входного UE и всех зарегистрированных QCI у UE с буфером.
+        После сброса прежнего отчёта сохраняется отчёт текущего TTI.
+        """
         result = self._empty_result(preserve_pdcch_blocked=preserve_pdcch_blocked)
         self._process_buffers(self._last_tti, users, {})
         self._last_users = users
-        result['transport_blocks'] = self.last_dl_batch.transport_blocks
         return result
 
     def _empty_result(self, preserve_pdcch_blocked: bool = False) -> Dict:
-        """
-        Вдруг пустой результат?
+        """Сбросить состояние планирования и вернуть пустой результат.
 
-        Используется когда нет UE для планирования:
-        - Нет eligible UE (все буферы пустые или неверный CQI)
-        - Пустой priority_list
-        - Нет UE с выделенным PDCCH (все заблокированы)
-
-        Returns:
-            Dict с пустыми результатами и PDCCH статистикой
+        Очищает last_dl_batch и возвращает transport_blocks=(). При полном
+        отказе PDCCH параметр preserve_pdcch_blocked позволяет сохранить
+        счётчик заблокированных UE. Новый отчёт и метрики нулевой передачи
+        формирует _complete_empty_dl_tti().
         """
         if self.verbose:
             print("[SCHEDULER] Empty result: No UE to schedule")
@@ -1050,8 +1048,10 @@ class SchedulerInterface:
         self._last_users = []
         self.last_ue_transmitted_bits = {}
         self._last_ue_capacity_bits = {}
+        self.last_dl_batch = None
 
         return {
+            'transport_blocks': (),
             'allocation': {},
             'statistics': {},
             'bitmap': {},
@@ -2950,18 +2950,12 @@ class QosAwareScheduler(SchedulerInterface):
 
     
     def _logical_channel_multiplexing(self, tb_size: int, buffer_status_list: List) -> List[SchedulingGrant]:
-        """
-        Мультиплексирование логических каналов в пределах одного транспортного 
-        блока на основе решений планировщика.
-        
-        Args:
-            tb_size (int): Размер транспортного блока (байты).
-            buffer_status_list (List): Список состояний буферов UE.
+        """Сформировать гранты в порядке приоритета QCI одного UE.
 
-        Returns:
-            List[SchedulingGrant]: Список грантов, определяющих количество байт,
-                для каждого логического канала UE.
-
+        Для каждого LC лимит потока из allocation_flow переводится из бит
+        в целые байты. Грант ограничен этим лимитом и остатком tb_size
+        в байтах. После гранта уменьшается остаток TB. Для нескольких LC
+        одного QCI лимит потока может использоваться повторно.
         """
         grants = []
 

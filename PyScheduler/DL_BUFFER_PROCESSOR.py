@@ -1,7 +1,7 @@
 """Исполнение окончательных DL-назначений за один TTI.
 
 Scheduler вызывает обработчик после PDSCH и передаёт свой callback
-мультиплексирования. Буферы списывают пакеты, transport blocks хранят
+мультиплексирования. Буферы списывают пакеты, транспортные блоки хранят
 снимки сегментов, Scheduler применяет результат к статистике.
 """
 
@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol, Sequence
 
-from AMC import AdaptiveModulationAndCoding, McsSelectionInput
+from AMC import AdaptiveModulationAndCoding, McsSelectionInput, is_integer
 from GLOBALS import bytes_to_bits
 from TRAFFIC_MODEL import Packet
 from TRANSPORT_BLOCK import PacketSnapshot, TbPlan, TransportBlock
@@ -154,6 +154,11 @@ class DlBufferProcessor:
     ) -> DlTransmissionBatch:
         """Обработать назначения текущего TTI и вернуть результат для каждого UE.
 
+        Для TTI, ID UE, индексов PRB и размеров выдачи допустимы целые
+        числа Python и NumPy. Логические значения исключены. Обработчик
+        проверяет все назначения до обращения к очередям. После начала
+        обработки UE повтор шага запрещён даже при ошибке выдачи.
+
         Args:
             tti: Неотрицательный номер TTI. После начала обработки очередей
                 следующий вызов должен иметь больший номер.
@@ -172,25 +177,29 @@ class DlBufferProcessor:
             BufferProcessingError: Ошибка при обработке конкретного UE.
                 Ранее списанные данные остаются списанными.
         """
-        if type(tti) is not int or tti < 0:
+        if not is_integer(tti) or tti < 0:
             raise ValueError("TTI должен быть неотрицательным целым числом")
+        tti = int(tti)
         if self._last_started_tti is not None and tti <= self._last_started_tti:
             raise ValueError(f"TTI {tti} уже обработан или был начат")
-        if len(set(ue_ids)) != len(ue_ids) or any(type(ue) is not int or ue < 0 for ue in ue_ids):
+        if len(set(ue_ids)) != len(ue_ids) or any(not is_integer(ue) or ue < 0 for ue in ue_ids):
             raise ValueError("Нужны уникальные неотрицательные идентификаторы UE")
-        if cqi_by_ue.keys() - set(ue_ids):
+        ue_ids = tuple(int(ue) for ue in ue_ids)
+        if any(not is_integer(key) for key in cqi_by_ue) or cqi_by_ue.keys() - set(ue_ids):
             raise ValueError("Назначен PRB для UE вне снимка текущего TTI")
         plans = {}
         occupied = set()
         for ue_id, context in cqi_by_ue.items():
             prbs = context.allocated_prbs
             for prb in prbs:
-                if type(prb) is not int or not 0 <= prb < self.prb_limit or prb in occupied:
+                if not is_integer(prb) or not 0 <= prb < self.prb_limit or prb in occupied:
                     raise ValueError(f"UE {ue_id}: недопустимый или повторный PRB {prb}")
                 occupied.add(prb)
-            if prbs and context.wb_cqi != 0:
+            if len(prbs) and not is_integer(context.wb_cqi):
+                raise ValueError("WB-CQI должен быть целым числом")
+            if len(prbs) and context.wb_cqi != 0:
                 mcs, tbs_bits = self.amc.select_mcs_and_tbs(context)
-                plans[ue_id] = TbPlan(tti, ue_id, tuple(prbs), mcs, tbs_bits)
+                plans[int(ue_id)] = TbPlan(tti, int(ue_id), tuple(map(int, prbs)), mcs, tbs_bits)
 
         # После начала извлечения текущий TTI нельзя повторить на тех же очередях.
         self._last_started_tti = tti
@@ -229,13 +238,13 @@ class DlBufferProcessor:
                 grant.ue_id != ue_id
                 or grant.lcid not in by_lcid
                 or grant.lcid in granted_by_lcid
-                or type(grant.num_bytes) is not int
+                or not is_integer(grant.num_bytes)
                 or grant.num_bytes < 0
             ):
                 raise ValueError("Некорректный грант для буфера UE")
             if grant.num_bytes:
                 grants.append(grant)
-                granted_by_lcid[grant.lcid] = grant.num_bytes
+                granted_by_lcid[grant.lcid] = int(grant.num_bytes)
         if sum(granted_by_lcid.values()) > plan.payload_budget_bytes:
             raise ValueError("Гранты превышают бюджет TB")
         if not grants:
@@ -247,13 +256,13 @@ class DlBufferProcessor:
         segments = []
         extracted_by_lcid = Counter()
         for packet in packets:
-            if packet.ue_id != ue_id or type(packet.size) is not int or packet.size <= 0:
+            if packet.ue_id != ue_id or not is_integer(packet.size) or packet.size <= 0:
                 raise ValueError("BufferManager вернул некорректный сегмент")
             lcid = self.lcid_for_bearer(packet.bearer_id) if self.lcid_for_bearer else None
             segments.append(PacketSnapshot.from_packet(packet, lcid))
-            extracted_by_lcid[lcid] += packet.size
+            extracted_by_lcid[lcid] += int(packet.size)
         if (
-            type(actual_bytes) is not int
+            not is_integer(actual_bytes)
             or actual_bytes != sum(extracted_by_lcid.values())
             or any(size > granted_by_lcid.get(lcid, 0) for lcid, size in extracted_by_lcid.items())
         ):

@@ -54,24 +54,25 @@ class TransportBlock:
     def __post_init__(self) -> None:
         """Вычислить TBS и проверить метаданные блока с расширенными полями.
 
-        При вызове без TTI, индексов PRB и overhead проверяются MCS и rb.
+        Проверяет MCS, число PRB и неотрицательный целый overhead в байтах.
         Для расширенного вызова проверяются уникальность и число переданных
-        индексов PRB, размер overhead, размеры и получатели сегментов, а
+        индексов PRB, размеры и получатели сегментов, а
         также вместимость блока.
         """
         tbs = AMC.get_tbs_bits(self.mcs, self.rb)
         object.__setattr__(self, "tbs", tbs)
-        # Старый конструктор проверял только MCS и число PRB.
+        if not AMC.is_integer(self.overhead_bytes) or self.overhead_bytes < 0:
+            raise ValueError("Overhead должен быть неотрицательным целым числом байт")
+        object.__setattr__(self, "overhead_bytes", int(self.overhead_bytes))
+        # Совместимый вызов без метаданных TTI допускает переданный список пакетов.
         if self.tti is None and not self.prb_indices and self.overhead_bytes == 0:
             return
         if self.prb_indices and (
             len(self.prb_indices) != self.rb or len(set(self.prb_indices)) != self.rb
         ):
             raise ValueError("Список PRB должен содержать rb уникальных индексов")
-        if type(self.overhead_bytes) is not int or self.overhead_bytes < 0:
-            raise ValueError("Overhead должен быть неотрицательным целым числом байт")
         if any(
-            type(packet.size) is not int or packet.size <= 0 or packet.ue_id != self.ue_id
+            not AMC.is_integer(packet.size) or packet.size <= 0 or packet.ue_id != self.ue_id
             for packet in self.buffer
         ):
             raise ValueError("Некорректный размер или получатель пакета TB")
@@ -85,8 +86,8 @@ class TransportBlock:
 
     @property
     def payload_bytes(self) -> int:
-        """Суммировать размеры пакетов или сегментов в байтах."""
-        return sum(packet.size for packet in self.buffer)
+        """Сложить размеры сегментов в байтах с использованием Python int."""
+        return sum(int(packet.size) for packet in self.buffer)
 
     @property
     def padding_bytes(self) -> int:
