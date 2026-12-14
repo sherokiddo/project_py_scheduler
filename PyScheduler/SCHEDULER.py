@@ -1756,94 +1756,14 @@ class BestCQIScheduler(SchedulerInterface):
         verbose: Отладочный вывод для планировщика (default: False)
     """
 
-    def __init__(self, lte_grid, bs, **kwargs):
-        """Инициализация BestCQI scheduler."""
-        super().__init__(
-            lte_grid=lte_grid,
-            bs=bs,
-            **kwargs)
-        self.prefilter_strategy = DefaultPrefilter()
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", BestCQIRanker, TDGreedyAllocator)
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Args:
-            eligible_ues: Отфильтрованные UE
-            tti: Текущий TTI
+        """Сохранить имя параметра для старых вызовов по ключу eligible_ues."""
+        return super()._calculate_priorities(eligible_ues, tti)
 
-        Returns:
-            List[Dict]: UE с добавленным полем 'priority'
-        """
-        for user in eligible_ues:
-            ue_id = user['UE_ID']
-            user['priority'] = self._get_wb_cqi(ue_id)  # Priority = CQI
-
-        if self.verbose:
-            avg_priority = (
-                sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
-                if eligible_ues
-                else 0.0
-            )
-            print(
-                f"[SCHEDULER.BestCQI TTI {tti}] Priority calculation: "
-                f"{len(eligible_ues)} UE, avg priority={avg_priority:.2f}"
-            )
-
-        return eligible_ues
-
-    #TODO: Уважаемые оптимизаторы. Вашему вниманию представляется 100%
-    # неоптимизированная логика. Ваша задача изучить, как лучше всего
-    # формировать приоритеты для BCQI
-
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                       eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Жадное распределение RBG: отдаем все RBG лучшему UE,
-        пока у него есть данные, потом следующему лучшему.
-        """
-        allocation = {user['UE_ID']: [] for user in eligible_ues}
-
-        if not ues_with_pdcch:
-            return allocation
-
-        bits_by_ue = {}
-        remaining_buffer = {}
-        for user in ues_with_pdcch:
-            uid = user['UE_ID']
-            cqi = self._get_wb_cqi(uid)
-            rate = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
-            bits_by_ue[uid] = rate
-            remaining_buffer[uid] = (
-                user.get('bs_buffer_size', 0) * 8 if rate > 0 else 0
-            )
-
-        rbg_size = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        for rbg_idx in range(total_rbg):
-            best_user = next(
-                (u for u in ues_with_pdcch if remaining_buffer[u['UE_ID']] > 0),
-                None,
-            )
-            if best_user is None:
-                break
-
-            ue_id = best_user['UE_ID']
-
-            # Выделение RBG
-            if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
-                rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-                allocation[ue_id].extend(rb_indices)
-                rbg_capacity = len(rb_indices) * bits_by_ue[ue_id]
-                remaining_buffer[ue_id] -= min(remaining_buffer[ue_id], rbg_capacity)
-
-        if self.verbose:
-            allocated_ues = [ue_id for ue_id, rbs in allocation.items() if len(rbs) > 0]
-            for ue_id in allocated_ues:
-                rb_list = allocation[ue_id]
-                print(f"[PDSCH] UE {ue_id}: {len(rb_list)} RB allocated "
-                      f"(RB {rb_list[0]}-{rb_list[-1]})")
-
-        return allocation
 
 class RoundRobinScheduler(SchedulerInterface):
     """
@@ -3500,6 +3420,108 @@ class ResourceAllocator(ABC):
         state: StateView,
     ) -> Dict[int, List[int]]:
         """Распределить RBG между UE, получившими PDCCH."""
+
+
+class BestCQIRanker:
+    """Стратегия ранжирования BestCQI по широкополосному WB CQI (M4a)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB",)
+    __slots__ = ()
+
+    def rank(
+        self,
+        windowed_ues: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> List[Dict]:
+        """Присвоить user['priority'] = WB CQI."""
+        for user in windowed_ues:
+            user["priority"] = views.cqi.get_wb(user["UE_ID"])
+
+        if views.verbose:
+            avg_priority = (
+                sum(u["priority"] for u in windowed_ues) / len(windowed_ues)
+                if windowed_ues
+                else 0.0
+            )
+            print(
+                f"[SCHEDULER.BestCQI TTI {views.tti}] Priority calculation: "
+                f"{len(windowed_ues)} UE, avg priority={avg_priority:.2f}"
+            )
+
+        return windowed_ues
+
+
+def _wb_bits_per_rb(ue_id: int, views: SchedulingViews) -> int:
+    """Оценить ёмкость PRB по валидному WB CQI."""
+    cqi = views.cqi.get_wb(ue_id)
+    return views.amc.bits_per_rb(int(cqi)) if _is_valid_cqi(cqi) else 0
+
+
+def _total_rbgs(grid: GridView) -> int:
+    """Вычислить общее количество RBG в одном слоте по геометрии сетки."""
+    rbg_size = grid.rbg_size()
+    return (grid.rb_per_slot + rbg_size - 1) // rbg_size
+
+
+class TDGreedyAllocator(ResourceAllocator):
+    """Жадный TD-аллокатор RBG с предфильтрацией по полной полосе (M4b/M4d: BestCQI, PF)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB",)
+
+    def __init__(self) -> None:
+        self.prefilter_strategy = DefaultPrefilter()
+
+    def allocate(
+        self,
+        tti: int,
+        ues_with_pdcch: List[Dict],
+        eligible_ues: List[Dict],
+        views: SchedulingViews,
+        state: StateView,
+    ) -> Dict[int, List[int]]:
+        """Жадно распределить RBG по убыванию приоритета до исчерпания буферов."""
+        allocation = {user["UE_ID"]: [] for user in eligible_ues}
+        if not ues_with_pdcch:
+            return allocation
+
+        bits_by_ue: Dict[int, int] = {}
+        remaining_buffer: Dict[int, int] = {}
+        for user in ues_with_pdcch:
+            uid = user["UE_ID"]
+            rate = _wb_bits_per_rb(uid, views)
+            bits_by_ue[uid] = rate
+            remaining_buffer[uid] = (
+                user.get("bs_buffer_size", 0) * 8 if rate > 0 else 0
+            )
+        total_rbg = _total_rbgs(views.grid)
+        # После опустошения очереди возвращаться к ней в этом TTI не нужно.
+        cursor = 0
+        for rbg_idx in range(total_rbg):
+            while cursor < len(ues_with_pdcch):
+                ue_id = ues_with_pdcch[cursor]["UE_ID"]
+                if remaining_buffer[ue_id] > 0:
+                    break
+                cursor += 1
+            else:
+                break
+
+            if views.grid.allocate_rbg(tti, rbg_idx, ue_id):
+                rb_indices = views.grid.rbg_indices(rbg_idx)
+                allocation[ue_id].extend(rb_indices)
+
+                rbg_capacity = len(rb_indices) * bits_by_ue[ue_id]
+                remaining_buffer[ue_id] -= min(remaining_buffer[ue_id], rbg_capacity)
+
+        if views.verbose:
+            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
+            total_rb = sum(len(rbs) for rbs in allocation.values())
+            print(
+                f"[SCHEDULER.TDGreedy TTI {tti}] PDSCH: "
+                f"{allocated_ues} UE, {total_rb} RB total"
+            )
+
+        return allocation
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
