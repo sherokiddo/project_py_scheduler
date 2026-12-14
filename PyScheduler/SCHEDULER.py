@@ -1916,102 +1916,14 @@ class ProportionalFairScheduler(SchedulerInterface):
     UE с хорошим CQI тоже получают бонус (efficiency).
     """
 
-    def __init__(self, lte_grid, bs, **kwargs):
-        super().__init__(lte_grid, bs, **kwargs)
-        self.prefilter_strategy = DefaultPrefilter()
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", ProportionalFairRanker, TDGreedyAllocator)
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Args:
-            eligible_ues: UE прошедшие eligibility проверку
-            tti: Текущий TTI
+        """Сохранить имя параметра для старых вызовов по ключу eligible_ues."""
+        return super()._calculate_priorities(eligible_ues, tti)
 
-        Returns:
-            List[Dict]: UE с рассчитанными PF-приоритетами
-        """
-        for user in eligible_ues:
-            ue_id = user['UE_ID']
-            cqi = self._get_wb_cqi(ue_id)
-            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
-            rb_per_slot = self.lte_grid.rb_per_slot
-            instant_rate = rb_per_slot * bits_per_rb
-            avg_throughput = user['ue'].average_throughput
-
-            denom = max(avg_throughput / 1000.0, 1e-6)
-            pf_metric = instant_rate / denom
-
-            user['priority']        = pf_metric
-            user['instant_rate']    = instant_rate  # Для debug
-
-            # avg_throughput = user['ue'].average_throughput
-            # if avg_throughput <= 0:
-            #     avg_throughput = 1e-6
-
-            # pf_metric = instant_throughput / avg_throughput
-
-            # return pf_metric
-
-        if self.verbose:
-            avg_priority = sum(u['priority'] for u in eligible_ues) / len(eligible_ues) if eligible_ues else 0
-            print(f"[SCHEDULER.ProportionalFair TTI {tti}] Priority calculation: "
-                  f"{len(eligible_ues)} UE, avg PF metric={avg_priority:.2f}")
-
-        return eligible_ues
-
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                        eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Выделяем RBG по приоритету (highest priority first).
-
-        Args:
-            tti: Текущий TTI
-            ues_with_pdcch: UE получившие PDCCH (отсортированы по priority)
-            eligible_ues: Все eligible UE
-
-        Returns:
-            Dict[int, List[int]]: Allocation map {ue_id: [rb_indices]}
-        """
-        allocation = {ue['UE_ID']: [] for ue in eligible_ues}
-
-        if not ues_with_pdcch:
-            return allocation
-
-        bits_by_ue = {}
-        remaining_buffer = {}
-        for user in ues_with_pdcch:
-            uid = user['UE_ID']
-            cqi = self._get_wb_cqi(uid)
-            rate = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
-            bits_by_ue[uid] = rate
-            remaining_buffer[uid] = (
-                user.get('bs_buffer_size', 0) * 8 if rate > 0 else 0
-            )
-
-        rbg_size = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        for rbg_idx in range(total_rbg):
-            best_user = next(
-                (u for u in ues_with_pdcch if remaining_buffer[u['UE_ID']] > 0),
-                None,
-            )
-            if best_user is None:
-                break
-
-            ue_id = best_user['UE_ID']
-
-            if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
-                rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-                allocation[ue_id].extend(rb_indices)
-                rbg_capacity = len(rb_indices) * bits_by_ue[ue_id]
-                remaining_buffer[ue_id] -= min(remaining_buffer[ue_id], rbg_capacity)
-
-        if self.verbose:
-            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
-            total_rb = sum(len(rbs) for rbs in allocation.values())
-            print(f"[SCHEDULER.ProportionalFair TTI {tti}] PDSCH: {allocated_ues} UE, {total_rb} RB total")
-
-        return allocation
 
 class FDxBestCQIScheduler(SchedulerInterface):
     """
@@ -3522,6 +3434,43 @@ class TDGreedyAllocator(ResourceAllocator):
             )
 
         return allocation
+
+
+class ProportionalFairRanker:
+    """Стратегия ранжирования Proportional Fair (M4c: r_WB / max(R/1000, 1e-6))."""
+
+    channel_awareness: Tuple[str, ...] = ("WB",)
+    __slots__ = ()
+
+    def rank(
+        self,
+        windowed_ues: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> List[Dict]:
+        """Рассчитать PF-метрику и записать user['priority'] и user['instant_rate']."""
+        rb_per_slot = views.grid.rb_per_slot
+        for user in windowed_ues:
+            ue_id = user["UE_ID"]
+            instant_rate = rb_per_slot * _wb_bits_per_rb(ue_id, views)
+            avg_throughput = views.stats.ue_throughput(ue_id)
+
+            denom = max(avg_throughput / 1000.0, 1e-6)
+            user["priority"] = instant_rate / denom
+            user["instant_rate"] = instant_rate
+
+        if views.verbose:
+            avg_priority = (
+                sum(u["priority"] for u in windowed_ues) / len(windowed_ues)
+                if windowed_ues
+                else 0.0
+            )
+            print(
+                f"[SCHEDULER.ProportionalFair TTI {views.tti}] Priority calculation: "
+                f"{len(windowed_ues)} UE, avg PF metric={avg_priority:.2f}"
+            )
+
+        return windowed_ues
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
