@@ -39,7 +39,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Dict, List, Optional, Tuple
-from RNG import RandomGenerator, RandomProvider, StreamAllocator
+from RNG import RandomProvider, StreamAllocator
 
 import numpy as np
 
@@ -303,13 +303,6 @@ class _TrafficRngStreams:
         if source is None:
             seed = GLOBALS.SEED
             source = StreamAllocator() if seed is None else StreamAllocator(seed=seed)
-        elif isinstance(source, RandomGenerator):
-            scope = f"{scope}:BASE={source.base_stream_idx}"
-            source = StreamAllocator(
-                seed=source.seed,
-                run_idx=source.run_idx,
-                engine=source.engine,
-            )
 
         self.source = source
         self.scope = scope
