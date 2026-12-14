@@ -28,7 +28,7 @@ import GLOBALS
 import numpy as np
 from BS_MODULE import BaseStation
 from typing import Optional
-from RNG import RandomGenerator, RandomProvider, StreamAllocator
+from RNG import RandomProvider, StreamAllocator
 
 class _ChannelRngStreams:
     def __init__(
@@ -37,14 +37,7 @@ class _ChannelRngStreams:
         scope: str,
         purpose: str,
     ):
-        if isinstance(source, RandomGenerator):
-            scope = f"{scope}:BASE={source.base_stream_idx}"
-            source = StreamAllocator(
-                seed=source.seed,
-                run_idx=source.run_idx,
-                engine=source.engine,
-            )
-
+        
         self.source = source
         self.providers: dict[int, RandomProvider] = {}
         stream_purpose = f"{scope}:{purpose}"
