@@ -76,6 +76,18 @@ class ControlledProvider:
         return max_val
 
 
+def advanced_provider_pair(engine, purpose):
+    providers = tuple(
+        StreamAllocator(seed=42, run_idx=3, engine=engine).get_provider(
+            "TEST", purpose, 37,
+        )
+        for _ in range(2)
+    )
+    for provider in providers:
+        provider.uniform()
+    return providers
+
+
 def make_bs(tdl=False):
     return SimpleNamespace(
         frequency_Hz=3.5e9,
@@ -167,6 +179,32 @@ class TestChannelRNG(ChannelTestCase):
                 model = make_model(condition, macro=macro, small=small)
                 self.assertIs(model.rng, macro)
                 self.assertIs(model.freq_fading.rng, small)
+
+    def test_channel_uses_preallocated_provider_state(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                macro, macro_reference = advanced_provider_pair(engine, "MACRO")
+                small, small_reference = advanced_provider_pair(engine, "TDL")
+                model = channel.ChannelInterface(
+                    make_bs(tdl=True), rng=macro, tdl_rng=small,
+                ).create("UMa")
+                self.assertEqual(
+                    model._calculate_o2i_car_loss(19),
+                    macro_reference.normal(mean=9.0, variance=25.0),
+                )
+
+                tdl = model.freq_fading
+                tdl.calculate_channel_gain(19, "LOS", "UMaModel", "outdoor")
+                angle_step = np.pi / tdl.NUM_SINUSOIDS
+                self.assertEqual(
+                    tdl.ues_info[19]["alpha"][0, 0],
+                    2 * angle_step + small_reference.uniform(-angle_step, angle_step),
+                )
+                self.assertIs(model._rng_for_ue(19), macro)
+                self.assertIs(tdl._rng_streams.get(19), small)
+
+                shared = channel.ChannelInterface(make_bs(tdl=True), rng=macro).create("UMa")
+                self.assertIs(shared.freq_fading._rng_streams.get(19), macro)
 
     def test_channel_registers_distinct_purposes_for_target_ue(self):
         for condition in CONDITIONS:
@@ -598,6 +636,20 @@ class TestMobilityModelsRngIntegration(unittest.TestCase):
                 self.assertIs(model.rng, rng)
                 self.assertTrue(rng.calls)
 
+    def test_mobility_uses_preallocated_provider_state(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                provider, reference = advanced_provider_pair(engine, "MOBILITY")
+                ue = make_mobility_ue()
+                model = MobilityInterface.create("RandomWalk", ue=ue, rng=provider)
+                self.assertIs(model.rng, provider)
+                self.assertEqual(
+                    model.current_velocity,
+                    reference.uniform(ue.velocity_min, ue.velocity_max),
+                )
+                self.assertEqual(model.current_direction, reference.uniform(0.0, 2 * np.pi))
+                self.assertEqual(provider.uniform(), reference.uniform())
+
     def test_models_do_not_call_global_numpy_random(self):
         def forbidden(*args, **kwargs):
             raise AssertionError("Mobility обратилась к глобальному NumPy RNG")
@@ -679,6 +731,24 @@ class TestTrafficRNGIntegration(unittest.TestCase):
                 rng = ControlledProvider()
                 model = self.create_traffic(name, rng)
                 self.assertIs(model.rng, rng)
+
+    def test_traffic_uses_preallocated_provider_state(self):
+        for engine in ENGINES:
+            for name in TRAFFIC_CASES:
+                with self.subTest(engine=engine, model=name):
+                    provider, reference = advanced_provider_pair(engine, "TRAFFIC")
+                    model = self.create_traffic(name, provider)
+                    packets = model.generate_traffic(37, 1000, 1000)
+
+                    if name == "Poisson":
+                        self.assertEqual(packets[0].creation_time, reference.exponential(mean=50.0))
+                        self.assertEqual(packets[0].size, reference.get_integer(150, 1499))
+                        purposes = ("INTERVAL", "SIZE")
+                    else:
+                        purposes = ("STATE", "PACKET")
+
+                    for purpose in purposes:
+                        self.assertIs(model._rng_streams.get(37, purpose), provider)
 
     def test_traffic_registers_streams_for_target_ue(self):
         purposes = {

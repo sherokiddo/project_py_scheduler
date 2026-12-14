@@ -22,11 +22,31 @@ sequenceDiagram
 
 Случайные величины при инициализации и на последующих шагах берутся из сохранённого провайдера модели. Если `rng` не передан, базовый конструктор создаёт свой аллокатор.
 
-## Классы и состояния
+### Классы моделей
 
-![Классы Mobility](assets/mobil.svg)
+```mermaid
+classDiagram
+    direction TB
 
-![Пауза движения](assets/mobility_states.svg)
+    MobilityInterface ..> MapBorders : границы карты
+    MobilityInterface ..> StreamAllocator : выделение RNG для UE
+    MobilityInterface <|-- RandomWalkModel
+    MobilityInterface <|-- RandomWaypointModel
+    MobilityInterface <|-- RandomDirectionModel
+    MobilityInterface <|-- GaussMarkovModel
+    MobilityInterface <|-- DiagonalWalkModel
+```
+
+## Пауза движения
+
+```mermaid
+stateDiagram-v2
+    [*] --> MOVING
+    MOVING : Обновление позиции
+    PAUSED : Скорость равна нулю
+    MOVING --> PAUSED : Достигнута цель
+    PAUSED --> MOVING : Время паузы истекло
+```
 
 - [Интерфейс модуля](README.md)
 - [Архитектура model/file](../specs/INT-MF-001.md)
