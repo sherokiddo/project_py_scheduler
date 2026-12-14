@@ -26,8 +26,8 @@
 # Изменения v1.2:
 #   - Добавлен необязательный параметр rng с контрактом RandomProvider
 #     в MobilityInterface и конструкторы всех пяти моделей мобильности.
-#   - Переданный генератор сохраняется в self.rng. Если rng не задан,
-#     создаётся RandomGenerator для обратной совместимости.
+#   - Переданный генератор сохраняется в self.rng. Если rng не передан, 
+#   создаётся аллокатор с GLOBALS.SEED
 #   - Начальные скорость и направление формируются через RNG
 #     в базовом классе MobilityInterface.
 #   - Случайный выбор скоростей, направлений и целевых координат
@@ -47,7 +47,7 @@ import numpy as np
 from BS_MODULE import BaseStation
 from UE_MODULE import UserEquipment
 import GLOBALS
-from RNG import RandomGenerator, RandomProvider, StreamAllocator
+from RNG import RandomProvider, StreamAllocator
 
 class MapBorders:
     """
@@ -138,13 +138,6 @@ class MobilityInterface:
         if rng is None:
             seed = GLOBALS.SEED
             rng = StreamAllocator() if seed is None else StreamAllocator(seed=seed)
-        elif isinstance(rng, RandomGenerator):
-            rng_scope = f"{rng_scope}:BASE={rng.base_stream_idx}"
-            rng = StreamAllocator(
-                seed=rng.seed,
-                run_idx=rng.run_idx,
-                engine=rng.engine,
-            )
 
         if isinstance(rng, StreamAllocator):
             purpose = f"{type(self).__name__}:{rng_scope}"
