@@ -444,6 +444,17 @@ def _read_mapping_stats(provider: Any, label: str, expected_tti: Optional[int] =
     return None
 
 
+def _format_csv_cell(val: Any, locale: str = "ru") -> Any:
+    """Форматировать ячейку CSV: None/отсутствует -> '', измеренный 0 сохраняется."""
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, float):
+        return str(val).replace(".", ",") if locale == "ru" else val
+    return val
+
+
 def _merge_ue_metrics(target: Dict[str, Any], incoming: Mapping[str, Any]) -> None:
     """Объединить per-UE метрики (отсутствует только None; 0 — валидное значение)."""
     for key, val in incoming.items():
@@ -1628,18 +1639,10 @@ class StatsManager:
                     headers.append(k)
 
         delimiter = ";" if locale == "ru" else ","
-        rows = []
-        for snapshot in self.history:
-            row = {}
-            for key in headers:
-                val = snapshot.get(key, 0)
-                if isinstance(val, dict):
-                    row[key] = json.dumps(val, ensure_ascii=False)
-                elif isinstance(val, float):
-                    row[key] = str(val).replace(".", ",") if locale == "ru" else val
-                else:
-                    row[key] = val
-            rows.append(row)
+        rows = [
+            {key: _format_csv_cell(snapshot.get(key), locale) for key in headers}
+            for snapshot in self.history
+        ]
 
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         with open(filename, "w", newline="", encoding="utf-8") as f:
@@ -1668,33 +1671,25 @@ class StatsManager:
         delimiter = ";" if locale == "ru" else ","
 
         standard_order = [
-            "tti", "ue_id", "rb_allocated", "throughput_bps",
+            "rb_allocated", "throughput_bps",
             "buffer_size_bytes", "cqi", "sinr", "cce_allocated",
         ]
-        extra_keys = set()
+        present_keys = set()
         for snap in self.detailed_history:
             for u_metrics in snap.get("ue_metrics", {}).values():
-                for k in u_metrics.keys():
-                    if k not in standard_order:
-                        extra_keys.add(k)
+                present_keys.update(u_metrics.keys())
 
-        fieldnames = standard_order + sorted(extra_keys)
+        ordered_std = [k for k in standard_order if k in present_keys]
+        extra_keys = sorted(k for k in present_keys if k not in standard_order and k not in ("tti", "ue_id"))
+        fieldnames = ["tti", "ue_id"] + ordered_std + extra_keys
 
         rows = []
         for snap in self.detailed_history:
             tti = snap.get("tti", 0)
             for ue_id, u_metrics in snap.get("ue_metrics", {}).items():
                 row = {"tti": tti, "ue_id": ue_id}
-                for k in fieldnames:
-                    if k in ("tti", "ue_id"):
-                        continue
-                    val = u_metrics.get(k, 0)
-                    if isinstance(val, (dict, list)):
-                        row[k] = json.dumps(val, ensure_ascii=False)
-                    elif isinstance(val, float):
-                        row[k] = str(val).replace(".", ",") if locale == "ru" else val
-                    else:
-                        row[k] = val
+                for k in fieldnames[2:]:
+                    row[k] = _format_csv_cell(u_metrics.get(k), locale)
                 rows.append(row)
 
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
@@ -1719,11 +1714,6 @@ class StatsManager:
 
         filename = filename or f"{self.config.file_prefix}_qos.csv"
         delimiter = ";" if locale == "ru" else ","
-
-        def _fmt(v: Any) -> Any:
-            if isinstance(v, float):
-                return str(v).replace(".", ",") if locale == "ru" else v
-            return v
 
         first_metrics = self.qos_history[0].get("qos_ue_metrics")
 
@@ -1773,25 +1763,28 @@ class StatsManager:
                     )
 
                     for qci in qci_keys:
-                        tx_bytes = bytes_transmitted.get(qci, 0)
-                        tx_bits = (
-                            GLOBALS.bytes_to_bits(tx_bytes)
-                            if hasattr(GLOBALS, "bytes_to_bits")
-                            else int(tx_bytes) * 8
-                        )
+                        tx_bytes = bytes_transmitted.get(qci)
+                        if tx_bytes is None:
+                            tx_bits: Any = ""
+                        else:
+                            tx_bits = (
+                                GLOBALS.bytes_to_bits(tx_bytes)
+                                if hasattr(GLOBALS, "bytes_to_bits")
+                                else int(tx_bytes) * 8
+                            )
                         rows.append({
                             "tti": tti,
                             "ue_id": ue_id,
                             "qci": qci,
-                            "buffer_size": buffer_size.get(qci, 0),
+                            "buffer_size": _format_csv_cell(buffer_size.get(qci), locale),
                             "bits_transmitted": tx_bits,
-                            "packets_transmitted": packets_transmitted.get(qci, 0),
-                            "late_packets_transmitted": late_packets_transmitted.get(qci, 0),
-                            "packets_added": packets_added.get(qci, 0),
-                            "packets_dropped": packets_dropped.get(qci, 0),
-                            "packets_expired": packets_expired.get(qci, 0),
-                            "hol_delay": _fmt(hol_delay.get(qci, 0)),
-                            "avg_delay": _fmt(avg_delay.get(qci, 0)),
+                            "packets_transmitted": _format_csv_cell(packets_transmitted.get(qci), locale),
+                            "late_packets_transmitted": _format_csv_cell(late_packets_transmitted.get(qci), locale),
+                            "packets_added": _format_csv_cell(packets_added.get(qci), locale),
+                            "packets_dropped": _format_csv_cell(packets_dropped.get(qci), locale),
+                            "packets_expired": _format_csv_cell(packets_expired.get(qci), locale),
+                            "hol_delay": _format_csv_cell(hol_delay.get(qci), locale),
+                            "avg_delay": _format_csv_cell(avg_delay.get(qci), locale),
                         })
         else:
             fieldnames = [
@@ -1806,7 +1799,7 @@ class StatsManager:
                     for fld in fieldnames:
                         if fld == "tti":
                             continue
-                        row[fld] = _fmt(item.get(fld, 0))
+                        row[fld] = _format_csv_cell(item.get(fld), locale)
                     rows.append(row)
 
         if not rows:
