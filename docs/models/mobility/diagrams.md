@@ -10,8 +10,11 @@ sequenceDiagram
     participant M as Модель движения
     UE->>F: create(model, ue, rng)
     F->>M: Конструктор с UE и rng
-    opt rng — StreamAllocator
+    opt Получен или создан StreamAllocator
         M->>R: get_provider(MOBILITY, purpose, UE_ID)
+        opt Ключ уже занят
+            M->>R: Повторить с суффиксом INSTANCE=N
+        end
         R-->>M: Провайдер для UE
     end
     M->>M: Начальная скорость и направление
@@ -37,7 +40,7 @@ classDiagram
     MobilityInterface <|-- DiagonalWalkModel
 ```
 
-## Пауза движения
+## Пауза в RandomDirection и DiagonalWalk
 
 ```mermaid
 stateDiagram-v2
@@ -49,4 +52,3 @@ stateDiagram-v2
 ```
 
 - [Интерфейс модуля](README.md)
-- [Архитектура model/file](../specs/INT-MF-001.md)

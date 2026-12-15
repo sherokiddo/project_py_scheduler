@@ -10,11 +10,13 @@
 
 ## 3. RNG
 
-Poisson использует `INTERVAL` и `SIZE`, OnOff — `STATE`, MMPP — `STATE` и `PACKET`. Periodic и ConstBitrate работают без RNG. Фабрика передаёт `rng` и `rng_scope` в случайные модели. При первом обращении к RNG модель выбирает `GLOBALS.RNG`, если он задан, затем переданный `rng` или собственный аллокатор. `SimpleGenerator` и `PacketManager` добавляют к `rng_scope` номер создания модели, а `PacketManager` также добавляет QCI. Провайдеры аллокатора выделяются по UE и назначению и сохраняются между вызовами.
+Фабрика передаёт `rng` и `rng_scope` в стохастические модели. Готовый `RandomProvider` используется с его текущим состоянием. При `rng=None` модель при первом запросе RNG создаёт `StreamAllocator(seed=GLOBALS.SEED)`, если seed задан, или `StreamAllocator()` с параметрами по умолчанию.
+
+При работе с аллокатором провайдеры выделяются по UE и назначению и сохраняются между вызовами. Poisson использует `INTERVAL` и `SIZE`, а OnOff и MMPP используют `STATE` и `PACKET`. Periodic и ConstBitrate работают без RNG. `SimpleGenerator` и `PacketManager` добавляют к `rng_scope` номер создания модели, а `PacketManager` также добавляет QCI.
 
 ## 4. Как проверить работу
 
-Следующая команда предназначена для локального `test_models_rng.py` в `PyScheduler/tests/mobility_module_tests/`.
+Тесты Traffic из `test_models_rng.py` запускаются из корня проекта.
 
 ```bash
 PYTHONPATH=PyScheduler python3 -m unittest discover \
@@ -98,13 +100,11 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 **Роль:** Внутренний метод.
 
-**Как работает:** После создания `dataclass` присваивает сроку отправки значение `creation_time + ttl_ms`.
+**Как работает:** Сохраняет явно заданный абсолютный `deadline`. При `deadline=None` рассчитывает срок отправки как `creation_time + ttl_ms`.
 
 **Принимает:** дополнительных аргументов нет.
 
-**Возвращает:** `None`; заполняет `deadline`.
-
-**Особенность:** Переданное в конструктор значение `deadline` перезаписывается: устанавливается `creation_time + ttl_ms`.
+**Возвращает:** `None`.
 
 ##### `age()`
 
@@ -124,7 +124,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 **Роль:** Вспомогательная операция.
 
-**Как работает:** Проверяет допустимость длины фрагмента, уменьшает размер исходного пакета и создаёт отдельный `Packet` с теми же метаданными.
+**Как работает:** Проверяет допустимость длины фрагмента, уменьшает размер исходного пакета и создаёт отдельный `Packet` с тем же абсолютным `deadline`.
 
 **Принимает:** `fragment_size` — Размер отделяемого фрагмента, байт (int).
 
@@ -140,7 +140,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 **Принимает:** дополнительных аргументов нет.
 
-**Возвращает:** `dict` с размером, идентификаторами, временем, приоритетом, QCI и признаками фрагмента.
+**Возвращает:** `dict` с размером, идентификаторами, временем создания, `ttl_ms`, `deadline`, приоритетом, QCI и признаком фрагмента.
 
 ##### `from_dict()`
 
@@ -148,7 +148,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 **Роль:** Совместимость / упрощённый интерфейс.
 
-**Как работает:** Читает данные из словаря и создаёт пакет с переданным `ue_id`, подставляя значения по умолчанию для необязательных полей.
+**Как работает:** Создаёт пакет с переданным `ue_id` и восстанавливает `deadline` из словаря. Если поле отсутствует или равно `None`, дедлайн рассчитывается по TTL.
 
 **Принимает:** `data` — Словарь полей пакета (Dict); `ue_id` — Идентификатор UE (int).
 
@@ -164,7 +164,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 **Роль:** Инициализация.
 
-**Как работает:** Сохраняет минимальный и максимальный размер пакета.
+**Как работает:** Проверяет порядок границ размера пакета. При равных границах Poisson, OnOff и MMPP используют фиксированный размер. При разных границах размер выбирается из целых значений в `[min_packet_size, max_packet_size)`.
 
 **Принимает:** `min_packet_size` — Минимальный размер пакета, байт (int); по умолчанию `150`; `max_packet_size` — Максимальный размер пакета, байт (int); по умолчанию `1500`.
 
@@ -222,7 +222,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 `generate_traffic(self, ue_id: int, current_time: int, update_interval: int) -> List[Packet]`
 
-Генерирует `Packet` в окне до `current_time` включительно. Среднее экспоненциального интервала равно `1000 / packet_rate` мс, размер берётся из `[min_packet_size, max_packet_size)`. При нулевой интенсивности или неположительном шаге возвращает пустой список.
+Генерирует `Packet` в окне до `current_time` включительно. Среднее экспоненциального интервала равно `1000 / packet_rate` мс. Размер выбирается по правилам `ITrafficModel`. При нулевой интенсивности или неположительном шаге возвращает пустой список.
 
 ##### `get_model_name()`
 
@@ -256,23 +256,25 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 `__init__(self, duration_on: float, duration_off: float, packet_rate: float, min_packet_size: int=150, max_packet_size: int=1500, rng_scope: str='', rng: Optional[RandomProvider | StreamAllocator]=None)`
 
+Средние длительности фаз `duration_on` и `duration_off` задаются в секундах. Конструктор принимает конечные положительные значения.
+
 ##### `generate_traffic()`
 
 `generate_traffic(self, ue_id: int, current_time: int, update_interval: int) -> List[Packet]`
 
-Продвигает фазы UE и генерирует пакеты в ON-фазе с постоянным тактом `1000 / packet_rate` мс и размером `max_packet_size`. Остаток до пакета хранится в состоянии UE.
+Продвигает фазы UE в пределах окна. В ON-фазе при положительной интенсивности использует экспоненциальные интервалы со средним `1000 / packet_rate` мс. Размер выбирается по правилам `ITrafficModel`. При `packet_rate=0` фазы продолжают переключаться, список пакетов остаётся пустым.
 
-##### `_get_state_rng()`
+##### `_rng_for_ue()`
 
-`_get_state_rng(self, ue_id: int) -> RandomProvider`
+`_rng_for_ue(self, ue_id: int, purpose: str) -> RandomProvider`
 
-При первом обращении выбирает источник RNG и получает поток `STATE` для UE.
+Возвращает готовый провайдер или получает провайдер аллокатора для UE и назначения. `STATE` обслуживает выбор начальной фазы и длительности фаз. `PACKET` обслуживает интервалы и размеры пакетов.
 
 ##### `_initialize_state()`
 
 `_initialize_state(self, ue_id: int, current_time: int, update_interval: int)`
 
-Инициализация состояния для нового UE
+Выбирает начальную фазу и её экспоненциальную длительность. Хранит конец фазы в миллисекундах симуляции.
 
 ##### `_switch_to_off()`
 
@@ -328,9 +330,9 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 ##### `__init__()`
 
-`__init__(self, packet_rates: List[float], transition_matrix: np.ndarray, min_packet_size: float=150, max_packet_size: float=1500, rng_scope: str='', rng: Optional[RandomProvider | StreamAllocator]=None)`
+`__init__(self, packet_rates: List[float], transition_matrix: Optional[np.ndarray]=None, min_packet_size: int=150, max_packet_size: int=1500, rng_scope: str='', rng: Optional[RandomProvider | StreamAllocator]=None)`
 
-Сохраняет интенсивности пакетов, матрицу интенсивностей переходов и параметры RNG. Размерность матрицы должна соответствовать числу состояний.
+Сохраняет интенсивности пакетов, матрицу интенсивностей переходов и параметры RNG. Размерность матрицы должна соответствовать числу состояний. При `transition_matrix=None` конструктор подставляет матрицу по умолчанию для одного или трёх состояний.
 
 ##### `_rng_for_ue()`
 
@@ -468,7 +470,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 `create_model(model_type: str, rng: Optional[RandomProvider | StreamAllocator]=None, rng_scope: str='', **kwargs) -> ITrafficModel`
 
-Создаёт модели `Poisson`, `OnOff`, `MMPP`, `Periodic`, `ConstBitrate`. Передаёт `rng` и `rng_scope` в случайные модели. Для MMPP без матрицы подставляет матрицу 3 × 3.
+Создаёт модели `Poisson`, `OnOff`, `MMPP`, `Periodic`, `ConstBitrate`. Передаёт `rng` и `rng_scope` в стохастические модели. Матрицу переходов MMPP по умолчанию задаёт конструктор модели.
 
 ##### `get_available_models()`
 
@@ -509,7 +511,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 `create_mmpp_model(packet_rates: List[float], transition_matrix: Optional[np.ndarray]=None, **kwargs) -> MMPPModel`
 
-Делегирует создание основной фабрике. Если `transition_matrix=None`, применяется её матрица по умолчанию.
+Делегирует создание основной фабрике. При `transition_matrix=None` действуют правила конструктора MMPP.
 
 ##### `create_periodic_model()`
 
@@ -914,7 +916,7 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 `set_model(self, ue_id: int, model_type: str, qci: Optional[QCI | int]=None, **params)`
 
-Создаёт и добавляет модель bearer. Итоговый `rng_scope` включает исходную область, QCI и номер создания модели для пары UE и QCI.
+Определяет итоговый `rng_scope`, затем один раз вызывает фабрику и добавляет созданную модель в профиль UE. Область включает исходный `rng_scope`, QCI и номер создания модели для пары UE и QCI.
 
 ##### `remove_bearer()`
 
@@ -983,15 +985,17 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 
 ### Связь с другими частями симулятора
 
-`SIMULATION_MANAGER.py` настраивает `PacketManager` и вызывает `generate_packets` в ходе работы симуляции. Дальше объекты `Packet` используются буферами сетевого планировщика в `BS_MODULE.py`.
+`SimulationManager.set_base_station()` создаёт `SimpleGenerator` для простого буфера БС или `PacketManager` для многоуровневого. Сгенерированные объекты `Packet` поступают в буфер БС.
 
 ## 6. Выполнение шага
 
-`SimulationManager.run_tti` вызывает `generate_packets` для UE с заданным профилем. `PacketManager` делегирует генерацию активным bearer, обновляет накопительную статистику и возвращает пакеты. Менеджер симуляции складывает их в буфер БС перед запуском планировщика.
+`SimulationManager.run_tti()` вызывает `generate_packets` для UE с назначенной моделью в `SimpleGenerator` или профилем в `PacketManager`. `PacketManager` делегирует генерацию активным bearer, обновляет накопительную статистику и возвращает пакеты. Менеджер симуляции складывает их в буфер БС перед запуском планировщика.
 
 ## 7. Ограничения
 
-Матрица MMPP по умолчанию рассчитана на три состояния. Интерфейс `Packet` сейчас пересчитывает явно переданный `deadline`; детали сериализации и фрагментации приведены в [аудите](audit.md).
+Для MMPP с числом состояний, отличным от одного и трёх, матрицу переходов нужно передать явно.
+
+В OnOff и MMPP интервал и размер пакета используют общий поток `PACKET`. При равных границах размера выборка RNG пропускается. Поэтому изменение режима размера может изменить времена следующих поступлений даже при том же `seed` и `run_idx`.
 
 ## 8. Связанные материалы
 
@@ -999,5 +1003,4 @@ print(len(packets), manager.get_statistics()["total_bytes"])
 - [Аудит](audit.md)
 - [План развития](features.md)
 - [Интеграция RNG](../specs/SPEC-FEAT-INT-001.md)
-- [Спецификация model/file](../specs/INT-MF-001.md)
 - [Подключение коллекторов](../specs/COLLECTOR_INTEGRATION.md)

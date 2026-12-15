@@ -6,15 +6,17 @@
 
 ## 2. Входы и результаты
 
-`ChannelInterface(bs, rng, tdl_rng=None).create(cond, ...)` создаёт модель для БС. `calculate_SINR` получает `UE_ID`, перемещение и расстояния в метрах, высоту UE и класс `outdoor`, `indoor` или `car`. Для SC обязательно `current_position=[x, y]`. Без TDL результат — скаляр SINR в дБ, с TDL — массив по ресурсным блокам.
+`ChannelInterface(bs, rng=None, tdl_rng=None).create(cond, ...)` создаёт модель для БС. `calculate_SINR` получает `UE_ID`, перемещение и расстояния в метрах, высоту UE и класс `outdoor`, `indoor` или `car`. Для SC передаётся `current_position=[x, y]`. Без TDL результатом служит скаляр SINR в дБ, с TDL возвращается массив по ресурсным блокам.
 
 ## 3. RNG
 
-При использовании `StreamAllocator` домен `CHANNEL` содержит раздельные назначения `LARGE_SCALE` и `TDL`. Ключ учитывает тип модели, `BS_ID` и `UE_ID`. При отсутствии `BS_ID` используется позиция и частота БС. Канал хранит провайдеры между вычислениями. Для TDL можно передать отдельный `tdl_rng`.
+При использовании `StreamAllocator` домен `CHANNEL` содержит раздельные назначения `LARGE_SCALE` и `TDL`. Ключ учитывает тип модели, `BS_ID` и `UE_ID`. При отсутствии `BS_ID` используется пара из позиции и частоты БС. Для повторных экземпляров с той же областью на общем аллокаторе канал резервирует номер экземпляра в `CHANNEL_INSTANCE` и добавляет `INSTANCE=N` к назначению потока UE. Порядок создания определяет, какой экземпляр получает каждый номер.
+
+Канал сохраняет провайдеры между вычислениями. При `rng=None` и отсутствии отдельного источника для TDL компоненты создают локальные аллокаторы при первом запросе RNG. Они используют `GLOBALS.SEED`, если он задан. При явной передаче готового провайдера компонент использует его текущее состояние. Для TDL можно передать отдельный `tdl_rng`.
 
 ## 4. Как проверить работу
 
-Следующая команда предназначена для локального `test_models_rng.py` в `PyScheduler/tests/mobility_module_tests/`.
+Тесты Channel из `test_models_rng.py` запускаются из корня проекта.
 
 ```bash
 PYTHONPATH=PyScheduler python3 -m unittest discover \
@@ -64,9 +66,9 @@ print(sinr)
 
 ##### `__init__()`
 
-`__init__(self, bs: BaseStation, rng: RandomProvider | StreamAllocator, tdl_rng: Optional[RandomProvider | StreamAllocator]=None)`
+`__init__(self, bs: BaseStation, rng: RandomProvider | StreamAllocator | None=None, tdl_rng: RandomProvider | StreamAllocator | None=None)`
 
-Сохраняет базовую станцию, обязательный `rng` и источник `tdl_rng`. Если `tdl_rng` не задан, TDL использует переданный источник RNG.
+Сохраняет базовую станцию и переданные источники RNG. При `tdl_rng=None` для TDL используется значение `rng`.
 
 ##### `get_conditions()`
 
@@ -791,7 +793,7 @@ SC NLOS path loss для UMi.
 
 При прямом вызове модель проверяет аргументы, выбирает обычный или SC-путь и рассчитывает потери, затем SINR. Если включён TDL, к SINR добавляется выигрыш по каждому ресурсному блоку. SC-ветка хранит отдельные позиции обновления LOS/NLOS и shadow fading.
 
-В `BaseStation._init_channel_model()` вызов `ChannelInterface(bs=self)` сейчас пропускает обязательный `rng` и завершается `TypeError`. `UserEquipment.UPD_CH_QUALITY()` также ещё не передаёт `current_position` для SC. Для примеров и изолированных проверок создавайте `ChannelInterface` с явным источником.
+`BaseStation._init_channel_model()` вызывает `ChannelInterface(bs=self)`. Обычные сценарии рассчитывают качество связи через `UserEquipment.UPD_CH_QUALITY()` с локальными источниками RNG. Для SC требуется передать `current_position`. Штатный метод `UPD_CH_QUALITY()` этот аргумент пока пропускает, а прямой вызов `calculate_SINR()` с координатами выполняется.
 
 ## 7. Ограничения
 
@@ -803,5 +805,4 @@ SC NLOS path loss для UMi.
 - [Аудит](audit.md)
 - [План развития](features.md)
 - [Интеграция RNG](../specs/SPEC-FEAT-INT-001.md)
-- [Спецификация model/file](../specs/INT-MF-001.md)
 - [Подключение коллекторов](../specs/COLLECTOR_INTEGRATION.md)

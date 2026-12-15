@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart TD
-    C["ChannelInterface с rng"] --> M["Модель RMa, UMa или UMi"]
+    C["ChannelInterface (rng по желанию)"] --> M["Модель RMa, UMa или UMi"]
     M --> SC{"SC включён?"}
     SC -->|Нет| A["Обычные потери канала"]
     SC -->|Да, с current_position| B["Потери с пространственной корреляцией"]
@@ -17,11 +17,40 @@ flowchart TD
 
 При использовании аллокатора `LARGE_SCALE` обслуживает потери, LOS/NLOS и затенение. `TDL` использует отдельное назначение для углов и фаз. Оба потока выделяются по UE и области модели БС.
 
-Штатный маршрут через BS требует передачи `rng`, а UE должен передать координаты для SC. Подробности в [аудите](audit.md).
+Штатный вызов из `BaseStation` использует `ChannelInterface(bs=self)`. Для прямого расчёта SC передаются координаты UE через `current_position`. Подробности в [аудите](audit.md).
 
 ## Классы
 
-![Классы Channel](assets/channelmodelClasses.svg)
+```mermaid
+classDiagram
+    direction LR
+
+    class ChannelInterface {
+        +create()
+    }
+
+    class ChannelModel {
+        +calculate_SINR()
+    }
+
+    class ChannelState {
+        last_los_position
+        last_sf_position
+    }
+
+    class TDLModel {
+        +calculate_channel_gain()
+    }
+
+    ChannelInterface ..> ChannelModel : создаёт
+    ChannelModel --> "0..*" ChannelState : состояние SC по UE
+    ChannelModel --> TDLModel : частотные замирания
+    ChannelModel <|-- RMaModel
+    ChannelModel <|-- UMaModel
+    ChannelModel <|-- UMiModel
+    ChannelModel <|-- RMaModel_SC
+    ChannelModel <|-- UMaModel_SC
+    ChannelModel <|-- UMiModel_SC
+```
 
 - [Интерфейс модуля](README.md)
-- [Архитектура model/file](../specs/INT-MF-001.md)

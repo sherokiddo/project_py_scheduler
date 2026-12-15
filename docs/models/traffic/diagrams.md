@@ -16,13 +16,55 @@ sequenceDiagram
     SM->>B: add_packet(ue_id, packet)
 ```
 
-У Poisson аллокатор выделяет потоки `INTERVAL` и `SIZE`. У OnOff используется `STATE`, у MMPP — `STATE` и `PACKET`. Periodic и ConstBitrate работают без случайной генерации.
+У Poisson аллокатор выделяет потоки `INTERVAL` и `SIZE`. OnOff и MMPP используют `STATE` для переходов и `PACKET` для генерации пакетов. Periodic и ConstBitrate работают без случайной генерации.
 
-## Классы и состояния
+## Модели трафика
 
-![Классы Traffic](assets/traf.svg)
+```mermaid
+classDiagram
+    direction LR
 
-![Фазы OnOff](assets/traffic_states.svg)
+    class TrafficModelFactory {
+        +create_model()
+    }
+
+    class ITrafficModel {
+        +generate_traffic()
+    }
+
+    TrafficModelFactory ..> ITrafficModel : создаёт модель
+    ITrafficModel <|-- PoissonModel
+    ITrafficModel <|-- OnOffModel
+    ITrafficModel <|-- MMPPModel
+    ITrafficModel <|-- PeriodicModel
+    ITrafficModel <|-- ConstBitrateModel
+```
+
+## Генераторы и профили UE
+
+```mermaid
+classDiagram
+    direction LR
+
+    SimpleGenerator --> ITrafficModel : одна модель на UE
+    PacketManager --> TrafficStatistics : обновляет
+    PacketManager --> UeTrafficProfile : хранит профиль UE
+    UeTrafficProfile --> Bearer : хранит потоки трафика UE
+    Bearer --> ITrafficModel : использует модель
+```
+
+## Фазы OnOff
+
+```mermaid
+stateDiagram-v2
+    state InitialPhase <<choice>>
+    [*] --> InitialPhase
+    InitialPhase --> ON : выбрана фаза ON
+    InitialPhase --> OFF : выбрана фаза OFF
+    ON : Генерация пакетов при положительной интенсивности
+    OFF : Пакеты не генерируются
+    ON --> OFF : истекло время ON
+    OFF --> ON : истекло время OFF
+```
 
 - [Интерфейс модуля](README.md)
-- [Архитектура model/file](../specs/INT-MF-001.md)
