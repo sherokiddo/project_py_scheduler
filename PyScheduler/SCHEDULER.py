@@ -3383,6 +3383,106 @@ class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
         return AllocationResult(allocation, capacity_bits, flow_budget_bits)
 
 
+class FDRoundRobinRanker(RoundRobinRanker):
+    """Стратегия ранжирования FD Round Robin с осведомлённостью WB+SB (M8d)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ()
+
+
+class FDRoundRobinAllocator(_ResultAllocateMixin, RRCyclicAllocator):
+    """Частотно-селективный циклический аллокатор FD_RR с выбором лучшего RBG (M8d)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    uses_rr_state: bool = True
+    __slots__ = ()
+
+    def __init__(self):
+        self.prefilter_strategy = PassThroughPrefilter("FD-RR per-RBG selection")
+
+    def allocate_result(
+        self,
+        tti: int,
+        ues_with_pdcch: List[Dict],
+        eligible_ues: List[Dict],
+        views: SchedulingViews,
+        state: StateView,
+    ) -> AllocationResult:
+        """Выделять каждому UE в циклическом порядке лучший свободный RBG по SB CQI."""
+        allocation = {ue["UE_ID"]: [] for ue in [*eligible_ues, *ues_with_pdcch]}
+        capacity_bits: Dict[int, int] = {}
+        num_ues = len(ues_with_pdcch)
+        if num_ues == 0:
+            return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+        remaining_buffer = {ue["UE_ID"]: ue.get("bs_buffer_size", 0) * 8 for ue in ues_with_pdcch}
+        sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
+        wb_by_ue = {u["UE_ID"]: views.cqi.get_wb(u["UE_ID"]) for u in ues_with_pdcch}
+        available_rbgs = set(range(_total_rbgs(views.grid)))
+        ue_index = state.get_rr_rbg_offset()
+
+        while available_rbgs:
+            made_progress = False
+            for _ in range(num_ues):
+                if not available_rbgs:
+                    break
+                ue = ues_with_pdcch[ue_index % num_ues]
+                ue_id = ue["UE_ID"]
+                ue_index += 1
+                if remaining_buffer[ue_id] <= 0:
+                    continue
+
+                best_rbg = max(
+                    available_rbgs,
+                    key=lambda idx, s=sb_by_ue[ue_id], w=wb_by_ue[ue_id]: (
+                        _resolve_rbg_cqi(s, idx, w),
+                        -idx,
+                    ),
+                )
+                best_cqi = _resolve_rbg_cqi(sb_by_ue[ue_id], best_rbg, wb_by_ue[ue_id])
+                if best_cqi <= 0:
+                    remaining_buffer[ue_id] = 0
+                    continue
+                bits_per_rb = views.amc.bits_per_rb(best_cqi)
+                if bits_per_rb <= 0:
+                    remaining_buffer[ue_id] = 0
+                    continue
+
+                available_rbgs.discard(best_rbg)
+                if views.grid.allocate_rbg(tti, best_rbg, ue_id):
+                    rb_indices = views.grid.rbg_indices(best_rbg)
+                    allocation[ue_id].extend(rb_indices)
+                    rbg_cap = len(rb_indices) * bits_per_rb
+                    remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_cap)
+                    capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + rbg_cap
+                made_progress = True
+            if not made_progress:
+                break
+
+        _finalize_rr_state(
+            ues_with_pdcch,
+            eligible_ues,
+            allocation,
+            ue_index,
+            views.prioritized_count,
+            state,
+        )
+        if num_ues == len(eligible_ues) and all(allocation.values()):
+            # При полном обходе оба смещения указывают на одного следующего UE.
+            next_uid = ues_with_pdcch[state.get_rr_rbg_offset()]["UE_ID"]
+            state.set_rr_ue_offset(
+                next(i for i, u in enumerate(eligible_ues) if u["UE_ID"] == next_uid)
+            )
+        if views.verbose:
+            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
+            total_rb = sum(len(rbs) for rbs in allocation.values())
+            print(
+                f"[SCHEDULER.FD_RR TTI {tti}] PDSCH: {allocated_ues} UE, "
+                f"{total_rb} RB total (next_offset={state.get_rr_rbg_offset()})"
+            )
+        return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
 _SCHEDULER_CLASSES = {
     "BestCQI": BestCQIScheduler,
@@ -3396,6 +3496,6 @@ _SCHEDULER_CLASSES = {
 }
 
 SCHEDULER_REGISTRY = {
-    name: cls._descriptor()
-    for name, cls in _SCHEDULER_CLASSES.items()
+    **{name: cls._descriptor() for name, cls in _SCHEDULER_CLASSES.items()},
+    "FD_RR": ("pair", FDRoundRobinRanker, FDRoundRobinAllocator),
 }
