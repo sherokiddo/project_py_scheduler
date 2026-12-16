@@ -203,6 +203,7 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD per-RBG selection"
     _log_tag: str = "FD_BestCQI"
+    _balance_prbs_on_tie = False
     __slots__ = ()
 
     def __init__(self):
@@ -263,7 +264,14 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
                 metric, precomputed_bits = self._score_candidate(
                     user, cqi, rbg_width, views
                 )
-                if metric > best_metric:
+                # Учитываем только успешно выданные PRB текущего TTI.
+                # При равной выдаче сохраняем исходный порядок PDCCH.
+                if metric > best_metric or (
+                    metric == best_metric
+                    and self._balance_prbs_on_tie
+                    and best_user is not None
+                    and len(allocation[ue_id]) < len(allocation[best_user["UE_ID"]])
+                ):
                     best_metric = metric
                     best_user = user
                     best_cqi = cqi
@@ -297,12 +305,13 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
 
 
 class FDProportionalFairAllocator(FDPerRBGAllocator):
-    """Частотно-селективный per-RBG аллокатор Proportional Fair (M6b)."""
+    """При равной PF-метрике отдавать RBG пользователю с меньшим числом PRB в TTI."""
 
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD-PF per-RBG selection"
     _log_tag: str = "FDxProportionalFair"
+    _balance_prbs_on_tie = True
     __slots__ = ()
 
     def _score_candidate(
