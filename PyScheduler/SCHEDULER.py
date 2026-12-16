@@ -119,7 +119,7 @@
 
 import GLOBALS
 from AMC import AdaptiveModulationAndCoding, is_valid_cqi as _is_valid_cqi
-from TRANSPORT_BLOCK import TransportBlock
+from TRANSPORT_BLOCK import TransportBlock as TransportBlock
 import time
 import math
 from abc import ABC, abstractmethod
@@ -381,6 +381,7 @@ class SchedulerInterface:
         self._last_pdcch_blocked_count = 0
 
         self.last_ue_transmitted_bits = {}
+        self._last_allocation_result = None
         self._last_ue_capacity_bits: Dict[int, int] = {}
 
         self.cqi_map: Dict[int, CQIMap] = {}
@@ -1169,6 +1170,7 @@ class SchedulerInterface:
         self._last_allocation = {}
         self._last_users = []
         self.last_ue_transmitted_bits = {}
+        self._last_allocation_result = None
         self._last_ue_capacity_bits = {}
 
         return {
@@ -1304,10 +1306,14 @@ class SchedulerInterface:
         """
         if self._allocator is not None:
             views = self._active_views or self._make_views(tti, eligible_ues or ues_with_pdcch)
-            return self._allocator.allocate(
+            raw = self._allocator.allocate_result(
                 tti, ues_with_pdcch, eligible_ues,
                 replace(views, grid=self._grid_view), self._rw_state_view,
             )
+            result = LegacyAllocationAdapter.normalize(raw)
+            self._last_allocation_result = result
+            self._last_ue_capacity_bits = result.ue_capacity_bits or {}
+            return result.ue_prbs
         raise NotImplementedError(
             f"{self.__class__.__name__} должен реализовать метод _allocate_pdsch()")
 
@@ -3209,6 +3215,27 @@ class UserRanker(Protocol):
         """Рассчитать и записать поле 'priority' для кандидатов окна."""
 
 
+@dataclass(slots=True)
+class AllocationResult:
+    """Результат этапа 6. Оба необязательных бюджета измеряются в битах."""
+
+    ue_prbs: Dict[int, List[int]]
+    ue_capacity_bits: Optional[Dict[int, int]] = None
+    flow_budget_bits: Optional[Dict[Tuple[int, int], int]] = None
+
+
+class LegacyAllocationAdapter:
+    """Сохранить контракт allocate() существующих стратегий."""
+
+    @staticmethod
+    def normalize(raw) -> AllocationResult:
+        if isinstance(raw, AllocationResult):
+            return raw
+        if isinstance(raw, dict):
+            return AllocationResult(raw)
+        raise TypeError("Allocator must return a PRB mapping or AllocationResult")
+
+
 class ResourceAllocator(ABC):
     """Базовый абстрактный класс стратегии предфильтрации и аллокации RBG (M3)."""
 
@@ -3246,6 +3273,11 @@ class ResourceAllocator(ABC):
         state: StateView,
     ) -> Dict[int, List[int]]:
         """Распределить RBG между UE, получившими PDCCH."""
+
+
+    def allocate_result(self, tti, ues_with_pdcch, eligible_ues, views, state):
+        """Прежние стратегии возвращают только списки PRB."""
+        return self.allocate(tti, ues_with_pdcch, eligible_ues, views, state)
 
 
 class BestCQIRanker:
