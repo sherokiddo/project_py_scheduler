@@ -117,6 +117,8 @@
 #------------------------------------------------------------------------------
 """
 
+import logging
+from numbers import Integral
 import GLOBALS
 from AMC import AdaptiveModulationAndCoding, is_valid_cqi as _is_valid_cqi
 from TRANSPORT_BLOCK import TransportBlock as TransportBlock
@@ -286,6 +288,11 @@ class SchedulerInterface:
             raise ValueError(f"Unknown algorithm '{algorithm}'. Valid algorithms: {valid}")
 
         match SCHEDULER_REGISTRY[algorithm]:
+            case ("custom", policy_cls, *policies) if len(policies) <= 1:
+                return SchedulerInterface(
+                    lte_grid, bs, custom_policy=policy_cls(), algorithm_name=algorithm,
+                    multiplexing=policies[0]() if policies else None, **kwargs,
+                )
             case ("legacy", scheduler_cls):
                 return scheduler_cls(lte_grid, bs, **kwargs)
             case ("pair", ranker_cls, allocator_cls, *policies) if len(policies) <= 1:
@@ -339,8 +346,14 @@ class SchedulerInterface:
                  ranker: Optional["UserRanker"] = None,
                  allocator: Optional["ResourceAllocator"] = None,
                  multiplexing: Optional["MultiplexingPolicy"] = None,
+                 custom_policy: Optional["CustomSchedulingPolicy"] = None,
                  algorithm_name: Optional[str] = None):
-        if ranker is None and allocator is None:
+        if custom_policy is not None:
+            if ranker is not None or allocator is not None:
+                raise ValueError("custom_policy cannot be combined with a strategy pair")
+            if not callable(getattr(custom_policy, "propose", None)):
+                raise TypeError("custom_policy must implement propose")
+        elif ranker is None and allocator is None:
             # Прямой вызов старого конструктора получает ту же пару, что и create().
             match self._descriptor():
                 case ("pair", ranker_cls, allocator_cls, *policies):
@@ -354,7 +367,9 @@ class SchedulerInterface:
         if multiplexing is not None and not callable(getattr(multiplexing, "multiplex", None)):
             raise TypeError("Invalid multiplexing policy")
         self._multiplexing = multiplexing
-        self._ranker = ranker
+        self._custom_policy = custom_policy
+        # До PDCCH custom использует общий порядок по WB CQI.
+        self._ranker = BestCQIRanker() if custom_policy is not None else ranker
         self._allocator = allocator
         self._has_rr_state = bool(getattr(allocator, "uses_rr_state", False))
         self._active_views = None
@@ -863,6 +878,8 @@ class SchedulerInterface:
         if self._allocator is not None:
             views = self._active_views or self._make_views(tti, priority_list)
             return self._allocator.prefilter(priority_list, views)
+        if self._custom_policy is not None:
+            return priority_list
         if self.prefilter_strategy is None:
             raise NotImplementedError(
                 f"{self.__class__.__name__}: не задана prefilter_strategy "
@@ -1323,13 +1340,34 @@ class SchedulerInterface:
         Выдать RBG пользователям с PDCCH и вернуть карту PRB для всех eligible UE.
         Запись в сетку и состояние ротации разрешена только при аллокации.
         """
-        if self._allocator is not None:
+        if self._allocator is not None or self._custom_policy is not None:
             views = self._active_views or self._make_views(tti, eligible_ues or ues_with_pdcch)
-            raw = self._allocator.allocate_result(
-                tti, ues_with_pdcch, eligible_ues,
-                replace(views, grid=self._grid_view), self._rw_state_view,
+            eligible = dict.fromkeys(u["UE_ID"] for u in eligible_ues)
+            granted = {u["UE_ID"] for u in ues_with_pdcch if u["UE_ID"] in eligible}
+            grid = _AllocationGridView(self.lte_grid, tti, granted)
+            proposal = self._custom_policy is not None
+            if proposal:
+                def candidates(users):
+                    return [{k: u[k] for k in ("UE_ID", "priority", "bs_buffer_size") if k in u}
+                            for u in users]
+
+                raw = self._custom_policy.propose(
+                    tti, candidates(eligible_ues), candidates(ues_with_pdcch),
+                    views, self._ro_state_view,
+                )
+            else:
+                raw = self._allocator.allocate_result(
+                    tti, ues_with_pdcch, eligible_ues,
+                    replace(views, grid=grid), self._rw_state_view,
+                )
+                if isinstance(raw, (AllocationResult, dict)):
+                    raw = LegacyAllocationAdapter.normalize(raw)
+            result = _validate_allocation(
+                raw, eligible, grid, views, proposal=proposal, has_mux=self._multiplexing is not None,
             )
-            result = LegacyAllocationAdapter.normalize(raw)
+            if proposal and not grid.commit(result.ue_prbs):
+                logging.getLogger(__name__).warning("TTI %s failed to commit proposal", tti)
+                result = AllocationResult({uid: [] for uid in eligible})
             self._last_allocation_result = result
             self._last_ue_capacity_bits = result.ue_capacity_bits or {}
             return result.ue_prbs
@@ -1993,6 +2031,9 @@ class GridView(Protocol):
     def allocate_rbg(self, tti: int, rbg_idx: int, ue_id: int) -> bool:
         """Попытаться выделить RBG пользователю на заданном TTI."""
 
+    def snapshot_free(self, tti: int) -> Tuple[int, ...]:
+        """Вернуть отсортированный кортеж свободных PRB на TTI без мутации сетки."""
+
 
 class AmcView(Protocol):
     """Контракт расчёта канальной ёмкости через модуль AMC."""
@@ -2195,6 +2236,24 @@ class LegacyGridView:
 
     def allocate_rbg(self, tti: int, rbg_idx: int, ue_id: int) -> bool:
         return self._grid.ALLOCATE_RBG(tti, rbg_idx, ue_id)
+
+    def snapshot_free(self, tti: int) -> Tuple[int, ...]:
+        """Вернуть отсортированный кортеж свободных PRB на TTI без мутации сетки."""
+        get_free = getattr(self._grid, "GET_FREE_RB_FOR_TTI", None)
+        free = get_free(tti) if callable(get_free) else None
+        if isinstance(free, list):
+            if len(free) == 2 * self.rb_per_slot:
+                return tuple(range(self.rb_per_slot))
+            counts = [0] * self.rb_per_slot
+            for rb in free:
+                counts[rb.freq_idx] += 1
+            return tuple(i for i, count in enumerate(counts) if count == 2)
+
+        # Совместимость с сетками, предоставляющими доступ только по одному RB.
+        slots = (f"sub_{tti % 10}_slot_0", f"sub_{tti % 10}_slot_1")
+        return tuple(i for i in range(self.rb_per_slot)
+                     if all((rb := self._grid.GET_RB(tti, slot, i)) is not None
+                            and rb.CHCK_RB() for slot in slots))
 
 
 class LegacyAmcView:
@@ -3481,6 +3540,179 @@ class FDRoundRobinAllocator(_ResultAllocateMixin, RRCyclicAllocator):
                 f"{total_rb} RB total (next_offset={state.get_rr_rbg_offset()})"
             )
         return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+
+@dataclass(frozen=True, slots=True)
+class AllocationProposal:
+    """Предложение до резервирования. Индексы PRB задаются полными RBG."""
+
+    ue_prbs: Dict[int, Tuple[int, ...]]
+    flow_budget_bits: Optional[Dict[Tuple[int, int], int]] = None
+
+
+class CustomSchedulingPolicy(Protocol):
+    """План после PDCCH. Запись в сетку остаётся за оркестратором."""
+
+    def propose(
+        self,
+        tti: int,
+        eligible_ues: List[Dict],
+        ues_with_pdcch: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> AllocationProposal: ...
+
+
+class ProposalOnlyMockPolicy:
+    """Демонстрация proposal-only. Предложить по одному свободному RBG на UE."""
+
+    def propose(self, tti, eligible_ues, ues_with_pdcch, views, state):
+        free = set(views.grid.snapshot_free(tti))
+        groups = (tuple(views.grid.rbg_indices(i)) for i in range(_total_rbgs(views.grid)))
+        available = (group for group in groups if free.issuperset(group))
+        return AllocationProposal(
+            {ue["UE_ID"]: group for ue, group in zip(ues_with_pdcch, available, strict=False)}
+        )
+
+
+def _is_index(value):
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, Integral) and not isinstance(value, bool) and value >= 0
+
+
+class _AllocationGridView(LegacyGridView):
+    """Учитывать только успешные выдачи этого вызова, не трогать чужие RBG."""
+
+    def __init__(self, grid, tti, granted):
+        super().__init__(grid)
+        self.tti = tti
+        self.granted = granted
+        self.acquired = {}
+        self.free = set(self.snapshot_free(tti))
+        self.total_groups = _total_rbgs(self)
+
+    def allocate_rbg(self, tti, rbg_idx, ue_id):
+        if (
+            tti != self.tti
+            or not _is_index(ue_id)
+            or ue_id not in self.granted
+            or not _is_index(rbg_idx)
+            or rbg_idx >= self.total_groups
+        ):
+            logging.getLogger(__name__).warning(
+                "Invalid reservation TTI=%s UE=%s RBG=%s", tti, ue_id, rbg_idx
+            )
+            return False
+        group = self.rbg_indices(rbg_idx)
+        if not group or not self.free.issuperset(group):
+            return False
+        if not super().allocate_rbg(tti, rbg_idx, ue_id):
+            return False
+        self.free.difference_update(group)
+        self.acquired.setdefault(ue_id, set()).update(group)
+        return True
+
+    def release_user(self, uid):
+        for i in sorted({rb // self.rbg_size() for rb in self.acquired.pop(uid, ())}):
+            self._grid.RELEASE_RBG(self.tti, i)
+
+    def commit(self, plan):
+        """Применять проверенный план последовательно. При отказе снять свои выдачи."""
+        for uid, indices in plan.items():
+            for i in dict.fromkeys(rb // self.rbg_size() for rb in indices):
+                if not self.allocate_rbg(self.tti, i, uid):
+                    for owner in list(self.acquired):
+                        self.release_user(owner)
+                    return False
+        return True
+
+
+def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux):
+    """Для пары сверить результат с выдачами, для плана — со свободными RBG."""
+
+    def reject(reason):
+        logging.getLogger(__name__).warning("TTI %s rejected allocation: %s", views.tti, reason)
+        for owner in list(grid.acquired):
+            grid.release_user(owner)
+        return AllocationResult({uid: [] for uid in eligible})
+
+    expected = AllocationProposal if proposal else AllocationResult
+    if not isinstance(raw, expected) or not isinstance(raw.ue_prbs, dict):
+        return reject("invalid allocation structure")
+    caps = None if proposal else raw.ue_capacity_bits
+    flows = raw.flow_budget_bits
+    if caps is not None and not isinstance(caps, dict):
+        return reject("invalid capacity map")
+    if flows is not None and (not has_mux or not isinstance(flows, dict)):
+        return reject("flow budgets require a multiplexing policy")
+
+    invalid = set()
+    taken = set()
+    for uid, indices in raw.ue_prbs.items():
+        if not _is_index(uid) or uid not in eligible:
+            return reject("unknown UE")
+        if not isinstance(indices, tuple if proposal else list) or any(
+            not _is_index(rb) or rb >= grid.rb_per_slot for rb in indices
+        ):
+            invalid.add(uid)
+            continue
+        blocks = set(indices)
+        if len(blocks) != len(indices) or (blocks and uid not in grid.granted):
+            invalid.add(uid)
+        if proposal:
+            if not blocks <= grid.free or blocks & taken:
+                return reject("occupied or overlapping PRBs")
+            groups = {rb // grid.rbg_size() for rb in blocks}
+            if any(not blocks.issuperset(grid.rbg_indices(i)) for i in groups):
+                return reject("incomplete RBG")
+            taken.update(blocks)
+        elif blocks != grid.acquired.get(uid, set()):
+            invalid.add(uid)
+    invalid.update(grid.acquired.keys() - raw.ue_prbs.keys())
+    if views.max_dl_ue_tti and len(grid.granted) > views.max_dl_ue_tti:
+        return reject("UE quota exceeded")
+    for uid, bits in (caps or {}).items():
+        if not _is_index(uid) or uid not in eligible:
+            return reject("invalid capacity owner")
+        if not _is_index(bits) or bool(bits) != bool(raw.ue_prbs.get(uid)):
+            invalid.add(uid)
+    totals = {}
+    for key, bits in (flows or {}).items():
+        if not isinstance(key, tuple) or len(key) != 2 or not all(_is_index(k) for k in key):
+            return reject("invalid flow key")
+        uid, qci = key
+        if uid not in grid.granted or not _is_index(bits):
+            return reject("invalid flow owner or budget")
+        if proposal and not any(b.qci == qci for b in views.buffers.get_status(uid)):
+            return reject("unknown QCI")
+        totals[uid] = totals.get(uid, 0) + bits
+    for uid, bits in totals.items():
+        if uid in invalid:
+            continue
+        limit = (
+            len(raw.ue_prbs.get(uid, ())) * _wb_bits_per_rb(uid, views)
+            if proposal
+            else (caps or {}).get(uid, 0)
+        )
+        if bits > limit:
+            invalid.add(uid)
+    if proposal:
+        if invalid or not taken:
+            return reject("empty or inconsistent proposal")
+        return AllocationResult(
+            {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, flow_budget_bits=flows
+        )
+    if invalid:
+        logging.getLogger(__name__).warning("TTI %s rejected UE %s", views.tti, invalid)
+        for uid in invalid:
+            grid.release_user(uid)
+            raw.ue_prbs[uid] = []
+            if caps is not None:
+                caps.pop(uid, None)
+        if flows is not None:
+            raw.flow_budget_bits = {k: v for k, v in flows.items() if k[0] not in invalid}
+    return raw
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
