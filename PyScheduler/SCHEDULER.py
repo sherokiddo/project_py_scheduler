@@ -288,13 +288,14 @@ class SchedulerInterface:
         match SCHEDULER_REGISTRY[algorithm]:
             case ("legacy", scheduler_cls):
                 return scheduler_cls(lte_grid, bs, **kwargs)
-            case ("pair", ranker_cls, allocator_cls):
+            case ("pair", ranker_cls, allocator_cls, *policies) if len(policies) <= 1:
                 scheduler_cls = _SCHEDULER_CLASSES.get(algorithm, SchedulerInterface)
                 # При замене legacy-маршрута его переопределения скрыли бы новую пару.
                 if scheduler_cls._descriptor() != SCHEDULER_REGISTRY[algorithm]:
                     scheduler_cls = SchedulerInterface
                 return scheduler_cls(
                     lte_grid, bs, ranker=ranker_cls(), allocator=allocator_cls(),
+                    multiplexing=policies[0]() if policies else None,
                     algorithm_name=algorithm, **kwargs,
                 )
             case _:
@@ -337,14 +338,22 @@ class SchedulerInterface:
                  *,
                  ranker: Optional["UserRanker"] = None,
                  allocator: Optional["ResourceAllocator"] = None,
+                 multiplexing: Optional["MultiplexingPolicy"] = None,
                  algorithm_name: Optional[str] = None):
         if ranker is None and allocator is None:
             # Прямой вызов старого конструктора получает ту же пару, что и create().
             match self._descriptor():
-                case ("pair", ranker_cls, allocator_cls):
+                case ("pair", ranker_cls, allocator_cls, *policies):
                     ranker, allocator = ranker_cls(), allocator_cls()
+                    if policies and multiplexing is None:
+                        multiplexing = policies[0]()
         if (ranker is None) != (allocator is None):
             raise ValueError("ranker and allocator must be provided together")
+        if getattr(allocator, "requires_multiplexing", False) and multiplexing is None:
+            raise ValueError("This allocator requires a multiplexing policy")
+        if multiplexing is not None and not callable(getattr(multiplexing, "multiplex", None)):
+            raise TypeError("Invalid multiplexing policy")
+        self._multiplexing = multiplexing
         self._ranker = ranker
         self._allocator = allocator
         self._has_rr_state = bool(getattr(allocator, "uses_rr_state", False))
@@ -932,6 +941,17 @@ class SchedulerInterface:
                 для каждого логического канала UE.
 
         """
+        if getattr(self, "_multiplexing", None) is not None:
+            if not buffer_status_list:
+                return []
+            result = self._last_allocation_result
+            flows = result.flow_budget_bits if result is not None else None
+            views = self._active_views or self._make_views(self._last_tti, [])
+            return self._multiplexing.multiplex(
+                views.tti, buffer_status_list[0].ue_id, tb_size, buffer_status_list,
+                flows or {}, views,
+            )
+
         # Simple buffer mode
         if self.lte_grid.bs.use_simple_buffer:
             if len(buffer_status_list) != 1:
@@ -1887,256 +1907,29 @@ class BasicQosAwareScheduler(SchedulerInterface):
 
 
 class QosAwareScheduler(SchedulerInterface):
-    """
-    QoS-Aware Scheduler.
-    
-    """
-    def __init__(self, lte_grid, bs, **kwargs):
-        """
-        Инициализация QoS-Aware Scheduler.
+    """QoS с отдельным бюджетом каждого потока UE/QCI."""
 
-        Args:
-            lte_grid: Экземпляр LTE Grid.
-            bs: Экземпляр Base Station.
-            max_dl_ue_tti: Максимум UE за TTI По умолчанию None.
-            pcfich: PCFICH значение. По умолчанию 2.
-            max_dl_cce_allowance: Лимит CCE. По умолчанию None.
-            verbose_pdcch: Отладочный вывод для PDCCH. По умолчанию False.
-            enable_window: Включить скользящее окно. По умолчанию True.
-            window_size: Размер окна в TTI. По умолчанию 100.
-            verbose: Отладочный вывод для планировщика. По умолчанию False.
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", QosAwareRanker, QosAwareAllocator, QosMultiplexingPolicy)
 
-        """
-        super().__init__(
-            lte_grid=lte_grid,
-            bs=bs,
-            **kwargs)
-        
-        self.allocation_flow = {}
-        self.prefilter_strategy = PassThroughPrefilter("FD-QoS per-RBG selection")
-    
-    def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Вычисление метрики приоритета для упорядочивания PDCCH-очереди.
+    @property
+    def allocation_flow(self):
+        """Совместимое представление единственного бюджета этапа 6."""
+        result = self._last_allocation_result
+        if result is None or result.flow_budget_bits is None:
+            self.allocation_flow = {}
+        return self._last_allocation_result.flow_budget_bits
 
-        Args:
-            windowed_ues (List[Dict]): Список пользователей после filter_by_window.
-            tti (int): Текущий TTI.
+    @allocation_flow.setter
+    def allocation_flow(self, value):
+        if self._last_allocation_result is None:
+            self._last_allocation_result = AllocationResult({})
+        self._last_allocation_result.flow_budget_bits = value
 
-        Returns:
-            List[Dict]: Список пользователей с расчитанной метрикой.
-
-        """
-        # Увеличение масштаба метрики для GBR, чтобы гарантировать, что они будут иметь приоритет над non-GBR
-        gbr_metric_scale = 1_000_000
-        urgency_scale = 1000
-
-        buffer_manager = self.lte_grid.bs.buffer_manager
-
-        for user in windowed_ues:
-            ue_id = user['UE_ID']
-            buffer_status_list = buffer_manager.get_buffer_status(ue_id)
-    
-            best_metric = 0.0
-    
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size <= 0:
-                    continue
-    
-                hol_delay = buffer_status.hol_delay
-                qci = buffer_status.qci
-                pdb = QCI(qci).get_delay_budget()
-    
-                urgency = self._sigmoid_delay_function(hol_delay, pdb)
-    
-                if GLOBALS.is_gbr(qci):
-                    metric = gbr_metric_scale + urgency_scale * urgency
-                else:
-                    metric = urgency_scale * urgency
-    
-                best_metric = max(best_metric, metric)
-    
-            user['priority'] = best_metric
-    
-        return windowed_ues
-
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                        eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Распределение PDSCH ресурсов (RBG) между UE.
-
-        Args:
-            tti (int): Текущий TTI.
-            ues_with_pdcch (List[Dict]): Список пользователей с успешно выделенным 
-            PDCCH.
-            eligible_ues (List[Dict]): Все eligible пользователи.
-
-        Returns:
-            Dict[int, List[int]]: Allocation map (UE_ID -> список freq_idx).
-
-        """
-        allocation = {u['UE_ID']: [] for u in eligible_ues}
-        self._last_ue_capacity_bits = {}
-
-        if not ues_with_pdcch:
-            return allocation
-        
-        remaining_flow_buffer = {}
-        buffer_manager = self.lte_grid.bs.buffer_manager
-
-        HOLdelays = {}
-        flows_for_schedule = []
-
-        for user in ues_with_pdcch:
-            ue_id = user['UE_ID']
-            buffer_status_list = buffer_manager.get_buffer_status(ue_id)
-
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size <= 0:
-                    continue
-
-                flow_qci = buffer_status.qci
-                hol_delay = buffer_status.hol_delay
-
-                flow = (ue_id, flow_qci)
-                flows_for_schedule.append(flow)
-
-                HOLdelays[flow] = hol_delay
-                remaining_flow_buffer[flow] = GLOBALS.bytes_to_bits(buffer_status.buffer_size)
-
-        self.allocation_flow = {f: 0 for f in flows_for_schedule}
-        rbg_size  = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        for rbg_idx in range(total_rbg):
-            
-            rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-            rbg_width = len(rb_indices)
-            best_metric = -1.0
-            best_flow_user = (None, 0)
-            best_rbg_bits = 0
-
-            flows_for_schedule = [
-                flow for flow in flows_for_schedule
-                if remaining_flow_buffer.get(flow, 0) > 0
-            ]
-
-            if not flows_for_schedule:
-                break
-
-            for ue_id, qci in flows_for_schedule:
-                cqi = _resolve_rbg_cqi(
-                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
-                )
-                if cqi <= 0:
-                    continue
-
-                bits_per_rb = self.amc_view.bits_per_rb(cqi)
-                r_j_k = rbg_width * bits_per_rb
-                avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
-                pf_metric = r_j_k / (denom ** 0.6)
-
-                if GLOBALS.is_gbr(qci):
-                    pdb = QCI(qci).get_delay_budget()
-                    hol_delay = HOLdelays.get((ue_id, qci))
-                    metric = self._sigmoid_delay_function(hol_delay, pdb) * pf_metric
-                else:
-                    metric = pf_metric
-
-                if metric > best_metric:
-                    best_metric = metric
-                    best_flow_user = (ue_id, qci)
-                    best_rbg_bits = r_j_k
-
-            best_ue_id, qci = best_flow_user
-            if best_ue_id is None:
-                continue
-
-            allocate_rbg = self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, best_ue_id)
-            if not allocate_rbg:
-                continue
-
-            allocation[best_ue_id].extend(rb_indices)
-            self.allocation_flow[best_flow_user] += best_rbg_bits
-            self._last_ue_capacity_bits[best_ue_id] = (
-                self._last_ue_capacity_bits.get(best_ue_id, 0) + best_rbg_bits
-            )
-
-            remaining_flow_buffer[best_flow_user] = max(
-                0, remaining_flow_buffer[best_flow_user] - best_rbg_bits
-            )
-            
-        return allocation
-    
     def _sigmoid_delay_function(self, hol_delay: int, packet_delay_budget: int) -> float:
-        """
-        Вычисление сигмоидной функции задержки для оценки приоритета потока.
-        
-        Args:
-            hol_delay (int): HOL задержка потока (мс).
-            packet_delay_budget (int): Максимально допустимая задержка пакета (мс).
+        return _sigmoid_delay_function(hol_delay, packet_delay_budget)
 
-        Returns:
-            float: Значение сигмоидной функции задержки.
-
-        """
-        par_a = 0.045
-        par_c = 10
-        par_D = 2 * packet_delay_budget / 3
-
-        return par_c / (1 + math.exp(-par_a * (hol_delay - par_D)))
-
-    
-    def _logical_channel_multiplexing(self, tb_size: int, buffer_status_list: List) -> List[SchedulingGrant]:
-        """
-        Мультиплексирование логических каналов в пределах одного транспортного 
-        блока на основе решений планировщика.
-        
-        Args:
-            tb_size (int): Размер транспортного блока (байты).
-            buffer_status_list (List): Список состояний буферов UE.
-
-        Returns:
-            List[SchedulingGrant]: Список грантов, определяющих количество байт,
-                для каждого логического канала UE.
-
-        """
-        grants = []
-
-        ue_id = buffer_status_list[0].ue_id
-
-        filtered_allocation_flow = {
-            flow[1]: allocation_bits
-            for flow, allocation_bits in self.allocation_flow.items()
-            if flow[0] == ue_id
-        }
-
-        sorted_buffer_status_list = sorted(
-            buffer_status_list,
-            key=lambda bs: QCI(bs.qci).get_priority()
-        )
-
-        for buffer_status in sorted_buffer_status_list:
-            if buffer_status.qci in filtered_allocation_flow:
-                if filtered_allocation_flow[buffer_status.qci] > 0:
-                    num_bits = filtered_allocation_flow[buffer_status.qci]
-                    num_bytes = GLOBALS.bits_to_bytes(num_bits)
-                    bytes_to_extract = num_bytes if num_bytes <= tb_size else tb_size
-                    grant = SchedulingGrant(
-                        ue_id=buffer_status.ue_id,
-                        num_bytes=bytes_to_extract,
-                        lcid=buffer_status.lcid,
-                    )
-
-                    grants.append(grant)
-
-                    tb_size -= bytes_to_extract
-                    if tb_size <= 0:
-                        break
-
-        return grants
-                
 
 #TODO: Финальный аккорд модуля. Новая архитектура готова. Теперь можно подумать
 # о развитии. Хочу отметить, что требуется еще много доработок. Вот список:
@@ -3409,6 +3202,186 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                     selected_group_map.pop(max_group, None)
 
         return AllocationResult(allocation, capacity_bits)
+
+
+def _sigmoid_delay_function(hol_delay: int, packet_delay_budget: int) -> float:
+    """Рассчитать сигмоидную функцию срочности по HOL-задержке и PDB (мс)."""
+    par_a = 0.045
+    par_c = 10
+    par_d = 2 * packet_delay_budget / 3
+    return par_c / (1 + math.exp(-par_a * (hol_delay - par_d)))
+
+
+class MultiplexingPolicy(Protocol):
+    """Контракт стратегии мультиплексирования логических каналов (M7b)."""
+
+    def multiplex(
+        self,
+        tti: int,
+        ue_id: int,
+        tb_size: int,
+        buffer_status_list: List,
+        flow_budget_bits: Dict[Tuple[int, int], int],
+        views: SchedulingViews,
+    ) -> List[SchedulingGrant]:
+        """Сформировать список SchedulingGrant для UE в пределах tb_size."""
+
+
+class QosMultiplexingPolicy:
+    """Выдать гранты по приоритету QCI в пределах бюджета UE и потока."""
+
+    def multiplex(self, tti, ue_id, tb_size, buffer_status_list, flow_budget_bits, views):
+        grants = []
+        for status in sorted(buffer_status_list, key=lambda bs: QCI(bs.qci).get_priority()):
+            bits = flow_budget_bits.get((ue_id, status.qci), 0)
+            if bits <= 0:
+                continue
+            take = min(GLOBALS.bits_to_bytes(bits), tb_size)
+            grants.append(SchedulingGrant(ue_id=status.ue_id, num_bytes=take, lcid=status.lcid))
+            tb_size -= take
+            if tb_size <= 0:
+                break
+        return grants
+
+
+class QosAwareRanker:
+    """Стратегия ранжирования QosAware по срочности GBR/non-GBR потоков (M7b)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ()
+
+    def rank(
+        self,
+        windowed_ues: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> List[Dict]:
+        """Рассчитать приоритет PDCCH-очереди по max сигмоидной срочности потока."""
+        gbr_metric_scale = 1_000_000
+        urgency_scale = 1000
+
+        for user in windowed_ues:
+            ue_id = user["UE_ID"]
+            best_metric = 0.0
+            for buffer_status in views.buffers.get_status(ue_id):
+                if buffer_status.buffer_size <= 0:
+                    continue
+                qci = buffer_status.qci
+                pdb = views.stats.delay_budget_of(qci)
+                urgency = _sigmoid_delay_function(buffer_status.hol_delay, pdb)
+                base = (
+                    gbr_metric_scale
+                    if views.stats.is_gbr(qci, ue_id=ue_id, lcid=buffer_status.lcid)
+                    else 0
+                )
+                best_metric = max(best_metric, base + urgency_scale * urgency)
+
+            user["priority"] = best_metric
+
+        return windowed_ues
+
+
+class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
+    """Распределение RBG для QosAwareScheduler с учётом очередей по QCI."""
+
+    channel_awareness = ("WB", "SB")
+
+    requires_multiplexing = True
+
+    def __init__(self):
+        self.prefilter_strategy = PassThroughPrefilter("FD-QoS per-RBG selection")
+
+    def allocate_result(self, tti, ues_with_pdcch, eligible_ues, views, state) -> AllocationResult:
+        allocation = {u['UE_ID']: [] for u in eligible_ues}
+        capacity_bits = {}
+
+        if not ues_with_pdcch:
+            return AllocationResult(allocation, capacity_bits)
+
+        remaining_flow_buffer = {}
+
+        hol_delays = {}
+        flows_for_schedule = []
+
+        for user in ues_with_pdcch:
+            ue_id = user['UE_ID']
+            buffer_status_list = views.buffers.get_status(ue_id)
+
+            for buffer_status in buffer_status_list:
+                if buffer_status.buffer_size <= 0:
+                    continue
+
+                flow_qci = buffer_status.qci
+                hol_delay = buffer_status.hol_delay
+
+                flow = (ue_id, flow_qci)
+                flows_for_schedule.append(flow)
+
+                hol_delays[flow] = hol_delay
+                remaining_flow_buffer[flow] = GLOBALS.bytes_to_bits(buffer_status.buffer_size)
+
+        flow_budget_bits = {f: 0 for f in flows_for_schedule}
+
+        for rbg_idx in range(_total_rbgs(views.grid)):
+
+            rb_indices = views.grid.rbg_indices(rbg_idx)
+            rbg_width = len(rb_indices)
+            best_metric = -1.0
+            best_flow_user = (None, 0)
+            best_rbg_bits = 0
+
+            flows_for_schedule = [
+                flow for flow in flows_for_schedule
+                if remaining_flow_buffer.get(flow, 0) > 0
+            ]
+
+            if not flows_for_schedule:
+                break
+
+            for ue_id, qci in flows_for_schedule:
+                cqi = _resolve_rbg_cqi(
+                    views.cqi.get_sb(ue_id), rbg_idx, views.cqi.get_wb(ue_id)
+                )
+                if cqi <= 0:
+                    continue
+
+                bits_per_rb = views.amc.bits_per_rb(cqi)
+                r_j_k = rbg_width * bits_per_rb
+                avg_tput = views.stats.qci_throughput(ue_id, qci)
+                denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
+                pf_metric = r_j_k / (denom ** 0.6)
+
+                if views.stats.is_gbr(qci):
+                    pdb = views.stats.delay_budget_of(qci)
+                    hol_delay = hol_delays.get((ue_id, qci))
+                    metric = _sigmoid_delay_function(hol_delay, pdb) * pf_metric
+                else:
+                    metric = pf_metric
+
+                if metric > best_metric:
+                    best_metric = metric
+                    best_flow_user = (ue_id, qci)
+                    best_rbg_bits = r_j_k
+
+            best_ue_id, qci = best_flow_user
+            if best_ue_id is None:
+                continue
+
+            allocate_rbg = views.grid.allocate_rbg(tti, rbg_idx, best_ue_id)
+            if not allocate_rbg:
+                continue
+
+            allocation[best_ue_id].extend(rb_indices)
+            flow_budget_bits[best_flow_user] += best_rbg_bits
+            capacity_bits[best_ue_id] = (
+                capacity_bits.get(best_ue_id, 0) + best_rbg_bits
+            )
+
+            remaining_flow_buffer[best_flow_user] = max(
+                0, remaining_flow_buffer[best_flow_user] - best_rbg_bits
+            )
+
+        return AllocationResult(allocation, capacity_bits, flow_budget_bits)
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
