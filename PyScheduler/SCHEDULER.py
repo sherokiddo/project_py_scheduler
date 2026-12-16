@@ -1827,129 +1827,15 @@ class ProportionalFairScheduler(SchedulerInterface):
 
 
 class FDxBestCQIScheduler(SchedulerInterface):
-    """
-    Frequency Domain BestCQI Scheduler
+    """Приоритет по WB CQI, выбор UE на каждом RBG по SB с возвратом к WB."""
 
-    Алгоритм:
-    1. Priority = wb_cqi (чем выше CQI, тем выше приоритет)
-    2. Сортировка UE по priority (descending)
-    3. Жадное распределение per-RBG лучшему UE опираясь на sb_cqi (Map)
-
-    Args:
-        lte_grid: Ресурсная сетка LTE
-        bs: Базовая станция
-        max_dl_ue_tti: Максимум UE за TTI (default: None = без ограничений)
-        pcfich: PCFICH value (default: 2)
-        max_dl_cce_allowance: Лимит CCE (default: None)
-        verbose_pdcch: Отладочный вывод для PDCCH (default: False)
-        enable_window: Включить скользящее окно (default: True)
-        window_size: Размер окна в TTI (default: 100)
-        verbose: Отладочный вывод для планировщика (default: False)
-    """
-
-    def __init__(self, lte_grid, bs, **kwargs):
-        """Инициализация FD_BestCQI scheduler."""
-        super().__init__(
-            lte_grid=lte_grid,
-            bs=bs,
-            **kwargs)
-        self.prefilter_strategy = PassThroughPrefilter("FD per-RBG selection")
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", FDBestCQIRanker, FDPerRBGAllocator)
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Args:
-            eligible_ues: Отфильтрованные UE
-            tti: Текущий TTI
+        return super()._calculate_priorities(eligible_ues, tti)
 
-        Returns:
-            List[Dict]: UE с добавленным полем 'priority'
-        """
-        for user in eligible_ues:
-            ue_id = user['UE_ID']
-            user['priority'] = self._get_wb_cqi(ue_id)  # Priority = CQI
-
-        if self.verbose:
-            avg_priority = (
-                sum(u['priority'] for u in eligible_ues) / len(eligible_ues)
-                if eligible_ues
-                else 0.0
-            )
-            print(
-                f"[SCHEDULER.FD_BestCQI TTI {tti}] Priority calculation: "
-                f"{len(eligible_ues)} UE, avg priority={avg_priority:.2f}"
-            )
-
-        return eligible_ues
-
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                       eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Greedy per-RBG:
-        для каждого RBG выбираем UE с максимальным SB CQI на этом RBG
-        (если SB CQI отсутствует — fallback на WB CQI).
-        Tie-break: оставляем первого в списке (он уже отсортирован по priority)
-        """
-        allocation = {user['UE_ID']: [] for user in eligible_ues}
-        self._last_ue_capacity_bits = {}
-
-        remaining_buffer = {
-            user['UE_ID']: user.get('bs_buffer_size', 0) * 8
-            for user in ues_with_pdcch
-        }
-
-        rbg_size = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        # Greedy per-RBG allocation
-        for rbg_idx in range(total_rbg):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-            rbg_width  = len(rb_indices)
-
-            best_user   = None
-            best_cqi    = -1
-
-            for user in ues_with_pdcch:
-                ue_id = user['UE_ID']
-                if remaining_buffer.get(ue_id, 0) <= 0:
-                    continue
-
-                # Получаем SB CQI для этого RBG (с fallback на WB)
-                cqi = _resolve_rbg_cqi(
-                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
-                )
-                if cqi <= 0:
-                    continue
-
-                if cqi > best_cqi:
-                    best_cqi    = cqi
-                    best_user   = user
-
-            if best_user is None:
-                continue
-
-            ue_id = best_user['UE_ID']
-
-            if not self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
-                continue
-            allocation[ue_id].extend(rb_indices)
-            bits_per_rb = self.amc_view.bits_per_rb(best_cqi)
-
-            rbg_capacity = rbg_width * bits_per_rb
-            remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
-            self._last_ue_capacity_bits[ue_id] = (
-                self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
-            )
-
-        if self.verbose:
-            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
-            total_rb = sum(len(rbs) for rbs in allocation.values())
-            print(f"SCHEDULER.FD_BestCQI [TTI {tti}] PDSCH: "
-                  f"{allocated_ues} UE, {total_rb} RB")
-
-        return allocation
 
 class FDxFairGreedyScheduler(SchedulerInterface):
     """
@@ -3566,6 +3452,132 @@ class RRCyclicAllocator(ResourceAllocator):
             )
 
         return allocation
+
+
+class FDBestCQIRanker(BestCQIRanker):
+    """Стратегия ранжирования FD BestCQI с учётом SB-осведомлённости аллокатора (M6a)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ()
+
+
+class _ResultAllocateMixin:
+    """Адаптер allocate() поверх allocate_result() без дублирования обёртки."""
+
+    __slots__ = ()
+
+    def allocate(
+        self,
+        tti: int,
+        ues_with_pdcch: List[Dict],
+        eligible_ues: List[Dict],
+        views: SchedulingViews,
+        state: StateView,
+    ) -> Dict[int, List[int]]:
+        """Вернуть карту выделенных RB (совместимость с контрактом ResourceAllocator)."""
+        return self.allocate_result(
+            tti, ues_with_pdcch, eligible_ues, views, state
+        ).ue_prbs
+
+
+class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
+    """Частотно-селективный per-RBG аллокатор FD_BCQI и база FD-семейства (M6a)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    uses_rr_state: bool = False
+    _prefilter_reason: str = "FD per-RBG selection"
+    _log_tag: str = "FD_BestCQI"
+    __slots__ = ()
+
+    def __init__(self):
+        self.prefilter_strategy = PassThroughPrefilter(self._prefilter_reason)
+
+    def _score_candidate(
+        self,
+        user: Dict,
+        cqi: int,
+        rbg_width: int,
+        views: SchedulingViews,
+    ) -> Tuple[float, Optional[int]]:
+        """Вернуть (метрику выбора, опционально рассчитанную ёмкость RBG в битах)."""
+        return float(cqi), None
+
+    def allocate_result(
+        self,
+        tti: int,
+        ues_with_pdcch: List[Dict],
+        eligible_ues: List[Dict],
+        views: SchedulingViews,
+        state: StateView,
+    ) -> AllocationResult:
+        """Распределить RBG по подполосной метрике и вернуть AllocationResult."""
+        allocation = {user["UE_ID"]: [] for user in eligible_ues}
+        capacity_bits: Dict[int, int] = {}
+        if not ues_with_pdcch:
+            return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+        remaining_buffer = {
+            user["UE_ID"]: user.get("bs_buffer_size", 0) * 8
+            for user in ues_with_pdcch
+        }
+        sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
+        wb_by_ue = {u["UE_ID"]: views.cqi.get_wb(u["UE_ID"]) for u in ues_with_pdcch}
+        total_rbg = _total_rbgs(views.grid)
+
+        for rbg_idx in range(total_rbg):
+            if all(buf <= 0 for buf in remaining_buffer.values()):
+                break
+
+            rb_indices = views.grid.rbg_indices(rbg_idx)
+            rbg_width = len(rb_indices)
+            best_user = None
+            best_metric = -1.0
+            best_cqi = 0
+            best_bits: Optional[int] = None
+
+            for user in ues_with_pdcch:
+                ue_id = user["UE_ID"]
+                if remaining_buffer.get(ue_id, 0) <= 0:
+                    continue
+
+                cqi = _resolve_rbg_cqi(sb_by_ue[ue_id], rbg_idx, wb_by_ue[ue_id])
+                if cqi <= 0:
+                    continue
+
+                metric, precomputed_bits = self._score_candidate(
+                    user, cqi, rbg_width, views
+                )
+                if metric > best_metric:
+                    best_metric = metric
+                    best_user = user
+                    best_cqi = cqi
+                    best_bits = precomputed_bits
+
+            if best_user is None:
+                continue
+
+            ue_id = best_user["UE_ID"]
+            if not views.grid.allocate_rbg(tti, rbg_idx, ue_id):
+                continue
+
+            allocation[ue_id].extend(rb_indices)
+            rbg_capacity = (
+                best_bits
+                if best_bits is not None
+                else rbg_width * views.amc.bits_per_rb(best_cqi)
+            )
+            remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+            capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + rbg_capacity
+
+        if views.verbose:
+            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
+            total_rb = sum(len(rbs) for rbs in allocation.values())
+            print(
+                f"SCHEDULER.{self._log_tag} [TTI {tti}] PDSCH: "
+                f"{allocated_ues} UE, {total_rb} RB"
+            )
+
+        return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
