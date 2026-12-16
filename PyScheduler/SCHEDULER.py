@@ -252,7 +252,7 @@ class SchedulerInterface:
         max_dl_cce_allowance: Лимит CCE
         verbose_pdcch: Отладочный вывод для PDCCH
         enable_window: Включить скользящее окно
-        window_size: Размер окна в TTI
+        window_size: Максимальное число UE в окне
         verbose: Отладочный вывод для всех этапов планирования (default: False)
     """
 
@@ -471,8 +471,9 @@ class SchedulerInterface:
         """
         Основной оркестратор этапов планирования ресурсов
         Этапы:
-        1. Фильтрация UE
-        2. Active window update - обновление скользящего окна
+        0. Обновление CQI по интервалу
+        1. Фильтрация UE с данными и валидным CQI
+        2. Выбор до window_size UE и ротация очереди
         3. Priority calculation - расчет приоритетов
         4. PList formation - выбор Priority UE
         5. PDCCH allocation - выделение управляющих ресурсов
@@ -538,7 +539,7 @@ class SchedulerInterface:
         else:
             return self._empty_result()
 
-        # Этап 4.5: PDSCH estimation
+        # Этап 4.5: предфильтрация по стратегии аллокатора
         priority_list_filtered = self._apply_pdsch_estimation(priority_list, tti)
         self._last_priority_list = priority_list_filtered
         self._last_priority_list_full = priority_list
@@ -880,7 +881,7 @@ class SchedulerInterface:
         """
         PDCCH allocation.
         Общая выдача CCE для всех алгоритмов, включая RoundRobin.
-        После распределения PDSCH неиспользованные CCE возвращаются.
+        После штатного завершения PDSCH освобождаются CCE пользователей без PRB.
 
         Args:
             priority_list: Список UE для планирования
@@ -1051,8 +1052,8 @@ class SchedulerInterface:
             cqi = self._get_wb_cqi(ueid)
             bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
 
-            # @IvanNoritsin: Тут по хорошему должен расчитываться размер транспортного
-            # блока (на основе allocated_rbs и MCS), но пока что у нас этого нет
+            # Частотный аллокатор передаёт ёмкость выбранных RBG в битах.
+            # Если бюджет не задан, используем прежнюю оценку по WB CQI.
             max_bits = self._last_ue_capacity_bits.get(ueid, allocated_rbs * bits_per_rb)
             max_bytes = max_bits // GLOBALS.BITS_PER_BYTE
 
@@ -1067,9 +1068,7 @@ class SchedulerInterface:
 
             buffer_status_list = buffer_manager.get_buffer_status(ueid)
 
-            # @IvanNoritsin: Мультиплексер принимает на вход размер транспорного
-            # блока, но т.к. у нас нет этой системы просто пердаём вместимость
-            # выделенных ресурсных блоков
+            # На вход мультиплексора передаётся доступное число целых байтов.
             grants = self._logical_channel_multiplexing(max_bytes, buffer_status_list)
 
             try:
@@ -1310,7 +1309,7 @@ class SchedulerInterface:
     def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
         """
         Ранкер выставляет приоритеты до общей сортировки и отбора top-N.
-        Подклассы без пары стратегий переопределяют этот метод.
+        Для RR порядок определяется ротацией и историей реальной выдачи.
         """
         if self._ranker is not None:
             views = self._active_views or self._make_views(tti, windowed_ues)
@@ -1801,7 +1800,7 @@ class BestCQIScheduler(SchedulerInterface):
         max_dl_cce_allowance: Лимит CCE (default: None)
         verbose_pdcch: Отладочный вывод для PDCCH (default: False)
         enable_window: Включить скользящее окно (default: True)
-        window_size: Размер окна в TTI (default: 100)
+        window_size: Максимальное число UE в окне (default: 100)
         verbose: Отладочный вывод для планировщика (default: False)
     """
 
