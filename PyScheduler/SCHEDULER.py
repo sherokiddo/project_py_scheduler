@@ -3068,6 +3068,8 @@ class LegacyAmcView:
         self._amc = amc
 
     def bits_per_rb(self, cqi: int, n_ports: int = 1) -> int:
+        if n_ports == 1:
+            return self._amc.GET_BITS_PER_RB(cqi)
         return self._amc.GET_BITS_PER_RB(cqi, n_ports=n_ports)
 
 
