@@ -1838,195 +1838,12 @@ class FDxBestCQIScheduler(SchedulerInterface):
 
 
 class FDxFairGreedyScheduler(SchedulerInterface):
-    """
-    Channel-Aware Per-round Greedy FD Scheduler
-    Объединяет долгосрочную справедливость с частотной селективностью
-    Формирует очередь в TD из обслуживаемых UE, затем последовательно
-    выделяет RBG UE с лучшим CQI для текущего RBG, убирая его из очереди
-    и двигаясь дальше по RBG.
-    Очередь сохраняется во времени.
+    """Раундовый FD-планировщик с ротацией при равном CQI."""
 
-    Алгоритм:
-      TD-фаза (calculate_priorities):
-        Ротация через rr_ue_offset — определяет порядок очереди и tie-break.
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", FDFairGreedyRanker, FDFairGreedyAllocator)
 
-      FD-фаза (_allocate_pdsch):
-        Для каждого RBG:
-          1. Из текущего раунда выбираем UE с лучшим SB CQI на этом RBG
-          2. Tie-break: при равном CQI побеждает тот, кто раньше в RR-очереди
-          3. Победитель удаляется из текущего раунда
-          4. Раунд опустел → перезапуск из всех UE с ненулевым буфером
-        После TTI: rr_ue_offset += 1 → в следующем TTI другой UE первый в очереди
-
-    Args:
-        lte_grid: Ресурсная сетка LTE
-        bs: Базовая станция
-        max_dl_ue_tti: Максимум UE за TTI (default: None = без ограничений)
-        pcfich: PCFICH value (default: 2)
-        max_dl_cce_allowance: Лимит CCE (default: None)
-        verbose_pdcch: Отладочный вывод для PDCCH (default: False)
-        enable_window: Включить скользящее окно (default: True)
-        window_size: Размер окна в TTI (default: 100)
-        verbose: Отладочный вывод для планировщика (default: False)
-    """
-
-    def __init__(self, lte_grid, bs, **kwargs):
-        super().__init__(lte_grid, bs, **kwargs)
-        self.prefilter_strategy = PassThroughPrefilter("FD-FGS per-RBG selection")
-
-    @property
-    def rr_ue_offset(self) -> int:
-        """Смещение ротации очереди пользователей (хранится в self.state)."""
-        return self.state.rr_ue_offset
-
-    @rr_ue_offset.setter
-    def rr_ue_offset(self, value: int) -> None:
-        self.state.rr_ue_offset = value
-
-    @property
-    def rr_rbg_offset(self) -> int:
-        """Смещение ротации RBG (хранится в self.state)."""
-        return self.state.rr_rbg_offset
-
-    @rr_rbg_offset.setter
-    def rr_rbg_offset(self, value: int) -> None:
-        self.state.rr_rbg_offset = value
-
-    def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
-        if eligible_count > 0:
-            self.state.rr_ue_offset = (self.state.rr_ue_offset + 1) % eligible_count
-            self.state.rr_rbg_offset = 0
-
-    def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Round-ротация: назначаем нисходящие приоритеты начиная с rr_ue_offset.
-
-        Приоритет используется в form_priority_list для сортировки, что даёт
-        base_queue в _allocate_pdsch уже в правильном RR-порядке.
-        Tie-break в FD-фазе работает автоматически через этот порядок.
-        """
-        num_ues = len(windowed_ues)
-        if num_ues == 0:
-            return windowed_ues
-
-        if self.max_dl_ue_tti and self.max_dl_ue_tti < num_ues:
-            ues_to_plan = self.max_dl_ue_tti
-        else:
-            ues_to_plan = num_ues
-
-        start_idx   = self.state.rr_ue_offset % num_ues
-        rotated_ues = windowed_ues[start_idx:] + windowed_ues[:start_idx]
-
-        for idx, user in enumerate(rotated_ues):
-            user['priority'] = ues_to_plan - idx
-
-        if self.verbose:
-            top_ue = rotated_ues[0]['UE_ID']
-            print(f"[SCHEDULER.FDxFGS TTI {tti}] Priority: Rotated (start UE {top_ue}, offset={self.state.rr_ue_offset})")
-
-        return rotated_ues
-
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                       eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Greedy per-RBG:
-        для каждого RBG выбираем UE с максимальным SB CQI на этом RBG
-        (если SB CQI отсутствует — fallback на WB CQI).
-        Tie-break: оставляем первого в списке (он уже отсортирован по priority)
-        """
-        allocation  = {user['UE_ID']: [] for user in eligible_ues}
-        self._last_ue_capacity_bits = {}
-        rbg_size    = self.lte_grid.GET_RBG_SIZE()
-        total_rbg   = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        num_ues = len(ues_with_pdcch)
-        if num_ues == 0:
-            return allocation
-
-        eligible_id_map = {ue['UE_ID']: idx for idx, ue in enumerate(eligible_ues)}
-        ue_index        = self.state.rr_rbg_offset
-        last_served_idx = -1
-
-        remaining_buffer = {
-            user['UE_ID']: user.get('bs_buffer_size', 0) * 8
-            for user in ues_with_pdcch
-        }
-
-        served_in_round = set()
-
-        for rbg_idx in range(total_rbg):
-
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-            rbg_width  = len(rb_indices)
-
-            for _ in range(2):
-                best_user = None
-                best_cqi  = -1
-
-                for k in range(num_ues):
-                    ue    = ues_with_pdcch[(ue_index + k) % num_ues]
-                    ue_id = ue['UE_ID']
-
-                    if remaining_buffer[ue_id] <= 0:
-                        continue
-                    if ue_id in served_in_round:
-                        continue
-
-                    cqi = _resolve_rbg_cqi(
-                        self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
-                    )
-                    if cqi <= 0:
-                        continue
-
-                    if cqi > best_cqi:
-                        best_cqi  = cqi
-                        best_user = ue
-
-                if best_user is not None:
-                    break
-
-                if served_in_round:
-                    served_in_round.clear()
-                else:
-                    break
-
-            if best_user is None:
-                continue
-
-            ue_id = best_user['UE_ID']
-
-            if self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, ue_id):
-                allocation[ue_id].extend(rb_indices)
-
-                bits_per_rb     = self.amc_view.bits_per_rb(best_cqi)
-                rbg_capacity    = rbg_width * bits_per_rb
-
-                remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
-                self._last_ue_capacity_bits[ue_id] = (
-                    self._last_ue_capacity_bits.get(ue_id, 0) + rbg_capacity
-                )
-
-                served_in_round.add(ue_id)
-                ue_index += 1
-
-                # RR bookkeeping как в RR: last_served_idx для rr_ue_offset
-                current_idx = eligible_id_map.get(ue_id, -1)
-                last_served_idx = current_idx
-
-        self.state.rr_rbg_offset = ue_index % num_ues
-        if last_served_idx >= 0 and len(eligible_ues) > 0:
-            self.state.rr_ue_offset = (last_served_idx + 1) % len(eligible_ues)
-
-        if self.verbose:
-            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
-            total_rb      = sum(len(rbs) for rbs in allocation.values())
-            print(f"[SCHEDULER.FDхFGS TTI {tti}] PDSCH: {allocated_ues} UE, {total_rb} RB total "
-                  f"(next_offset={self.state.rr_rbg_offset})")
-
-        return allocation
 
 class FDxProportionalFairScheduler(SchedulerInterface):
     """PF с пересчётом метрики для каждого RBG."""
@@ -3243,9 +3060,7 @@ class RRCyclicAllocator(ResourceAllocator):
         state: StateView,
     ) -> None:
         """Сдвинуть очередь UE на 1 и сбросить rr_rbg_offset при полном отказе PDCCH."""
-        if eligible_count > 0:
-            state.set_rr_ue_offset((state.get_rr_ue_offset() + 1) % eligible_count)
-            state.set_rr_rbg_offset(0)
+        _advance_rr_on_pdcch_block(eligible_count, state)
 
     def allocate(
         self,
@@ -3457,6 +3272,167 @@ class FDProportionalFairAllocator(FDPerRBGAllocator):
         avg_tput = views.stats.ue_throughput(user["UE_ID"])
         denom = max(avg_tput / 1000.0, 1e-6)
         return r_j_k / denom, r_j_k
+
+
+def _advance_rr_on_pdcch_block(eligible_count: int, state: StateView) -> None:
+    """Сдвинуть rr_ue_offset на 1 и обнулить rr_rbg_offset при полном отказе PDCCH."""
+    if eligible_count > 0:
+        state.set_rr_ue_offset((state.get_rr_ue_offset() + 1) % eligible_count)
+        state.set_rr_rbg_offset(0)
+
+
+class FDFairGreedyRanker:
+    """Стратегия ранжирования FD_FGS по rr_ue_offset без пересортировки ue_last_served (M6c)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ()
+
+    def rank(
+        self,
+        windowed_ues: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> List[Dict]:
+        """Повернуть windowed_ues по rr_ue_offset и присвоить нисходящий priority."""
+        if not windowed_ues:
+            return windowed_ues
+
+        rr_ue_offset = state.get_rr_ue_offset()
+        rotated_ues, ues_to_plan = _rotate_window(
+            windowed_ues, rr_ue_offset, views.max_dl_ue_tti
+        )
+
+        for idx, user in enumerate(rotated_ues):
+            user["priority"] = ues_to_plan - idx
+
+        if views.verbose:
+            top_ue = rotated_ues[0]["UE_ID"]
+            print(
+                f"[SCHEDULER.FDxFGS TTI {views.tti}] Priority: "
+                f"Rotated (start UE {top_ue}, offset={rr_ue_offset})"
+            )
+
+        return rotated_ues
+
+
+class FDFairGreedyAllocator(FDPerRBGAllocator):
+    """Per-round greedy частотно-селективный аллокатор FD_FGS (M6c)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    uses_rr_state: bool = True
+    _prefilter_reason: str = "FD-FGS per-RBG selection"
+    __slots__ = ()
+
+    def on_pdcch_blocked_all(
+        self,
+        eligible_count: int,
+        state: StateView,
+    ) -> None:
+        """Сдвинуть rr_ue_offset и сбросить rr_rbg_offset при полном отказе PDCCH."""
+        _advance_rr_on_pdcch_block(eligible_count, state)
+
+    @staticmethod
+    def _pick_round_winner(
+        rbg_idx: int,
+        ues_with_pdcch: List[Dict],
+        ue_index: int,
+        remaining_buffer: Dict[int, int],
+        served_in_round: set,
+        sb_by_ue: Dict[int, List[int]],
+        wb_by_ue: Dict[int, int],
+    ) -> Tuple[Optional[Dict], int]:
+        """Выбрать UE с максимальным SB CQI из ещё не обслуженных в текущем раунде."""
+        num_ues = len(ues_with_pdcch)
+        for _ in range(2):
+            best_user = None
+            best_cqi = -1
+            for k in range(num_ues):
+                ue = ues_with_pdcch[(ue_index + k) % num_ues]
+                uid = ue["UE_ID"]
+                if remaining_buffer[uid] <= 0 or uid in served_in_round:
+                    continue
+                cqi = _resolve_rbg_cqi(sb_by_ue[uid], rbg_idx, wb_by_ue[uid])
+                if cqi <= 0:
+                    continue
+                if cqi > best_cqi:
+                    best_cqi = cqi
+                    best_user = ue
+            if best_user is not None:
+                return best_user, best_cqi
+            if not served_in_round:
+                return None, -1
+            served_in_round.clear()
+        return None, -1
+
+    def allocate_result(
+        self,
+        tti: int,
+        ues_with_pdcch: List[Dict],
+        eligible_ues: List[Dict],
+        views: SchedulingViews,
+        state: StateView,
+    ) -> AllocationResult:
+        """Распределить RBG по раундам (один RBG за раунд на UE) и обновить RR-смещения."""
+        allocation = {user["UE_ID"]: [] for user in eligible_ues}
+        capacity_bits: Dict[int, int] = {}
+        num_ues = len(ues_with_pdcch)
+        if num_ues == 0:
+            return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+        total_rbg = _total_rbgs(views.grid)
+        eligible_id_map = {ue["UE_ID"]: idx for idx, ue in enumerate(eligible_ues)}
+        ue_index = state.get_rr_rbg_offset()
+        last_served_idx = -1
+        remaining_buffer = {
+            user["UE_ID"]: user.get("bs_buffer_size", 0) * 8
+            for user in ues_with_pdcch
+        }
+        sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
+        wb_by_ue = {u["UE_ID"]: views.cqi.get_wb(u["UE_ID"]) for u in ues_with_pdcch}
+        served_in_round: set = set()
+
+        for rbg_idx in range(total_rbg):
+            if all(buf <= 0 for buf in remaining_buffer.values()):
+                break
+
+            best_user, best_cqi = self._pick_round_winner(
+                rbg_idx,
+                ues_with_pdcch,
+                ue_index,
+                remaining_buffer,
+                served_in_round,
+                sb_by_ue,
+                wb_by_ue,
+            )
+            if best_user is None or best_cqi <= 0:
+                continue
+
+            ue_id = best_user["UE_ID"]
+            rb_indices = views.grid.rbg_indices(rbg_idx)
+            if not views.grid.allocate_rbg(tti, rbg_idx, ue_id):
+                continue
+
+            allocation[ue_id].extend(rb_indices)
+            rbg_capacity = len(rb_indices) * views.amc.bits_per_rb(best_cqi)
+            remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_capacity)
+            capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + rbg_capacity
+            served_in_round.add(ue_id)
+            ue_index += 1
+            last_served_idx = eligible_id_map.get(ue_id, -1)
+
+        state.set_rr_rbg_offset(ue_index % num_ues)
+        if last_served_idx >= 0 and len(eligible_ues) > 0:
+            state.set_rr_ue_offset((last_served_idx + 1) % len(eligible_ues))
+
+        if views.verbose:
+            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
+            total_rb = sum(len(rbs) for rbs in allocation.values())
+            print(
+                f"[SCHEDULER.FDxFGS TTI {tti}] PDSCH: {allocated_ues} UE, "
+                f"{total_rb} RB total (next_offset={state.get_rr_rbg_offset()})"
+            )
+
+        return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
