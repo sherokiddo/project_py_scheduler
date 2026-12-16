@@ -1,0 +1,152 @@
+"""Проверка фактических выдач и предложений до резервирования ресурсов."""
+
+import logging
+from numbers import Integral
+
+from .contracts import (
+    AllocationProposal,
+    AllocationResult,
+    LegacyGridView,
+    _total_rbgs,
+    _wb_bits_per_rb,
+)
+
+
+def _is_index(value):
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, Integral) and not isinstance(value, bool) and value >= 0
+
+
+class _AllocationGridView(LegacyGridView):
+    """Учитывать только успешные выдачи этого вызова, не трогать чужие RBG."""
+
+    def __init__(self, grid, tti, granted):
+        super().__init__(grid)
+        self.tti = tti
+        self.granted = granted
+        self.acquired = {}
+        self.free = set(self.snapshot_free(tti))
+        self.total_groups = _total_rbgs(self)
+
+    def allocate_rbg(self, tti, rbg_idx, ue_id):
+        if (
+            tti != self.tti
+            or not _is_index(ue_id)
+            or ue_id not in self.granted
+            or not _is_index(rbg_idx)
+            or rbg_idx >= self.total_groups
+        ):
+            logging.getLogger(__name__).warning(
+                "Invalid reservation TTI=%s UE=%s RBG=%s", tti, ue_id, rbg_idx
+            )
+            return False
+        group = self.rbg_indices(rbg_idx)
+        if not group or not self.free.issuperset(group):
+            return False
+        if not super().allocate_rbg(tti, rbg_idx, ue_id):
+            return False
+        self.free.difference_update(group)
+        self.acquired.setdefault(ue_id, set()).update(group)
+        return True
+
+    def release_user(self, uid):
+        for i in sorted({rb // self.rbg_size() for rb in self.acquired.pop(uid, ())}):
+            self._grid.RELEASE_RBG(self.tti, i)
+
+    def commit(self, plan):
+        """Применять проверенный план последовательно. При отказе снять свои выдачи."""
+        for uid, indices in plan.items():
+            for i in dict.fromkeys(rb // self.rbg_size() for rb in indices):
+                if not self.allocate_rbg(self.tti, i, uid):
+                    for owner in list(self.acquired):
+                        self.release_user(owner)
+                    return False
+        return True
+
+
+def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux):
+    """Для пары сверить результат с выдачами, для плана — со свободными RBG."""
+
+    def reject(reason):
+        logging.getLogger(__name__).warning("TTI %s rejected allocation: %s", views.tti, reason)
+        for owner in list(grid.acquired):
+            grid.release_user(owner)
+        return AllocationResult({uid: [] for uid in eligible})
+
+    expected = AllocationProposal if proposal else AllocationResult
+    if not isinstance(raw, expected) or not isinstance(raw.ue_prbs, dict):
+        return reject("invalid allocation structure")
+    caps = None if proposal else raw.ue_capacity_bits
+    flows = raw.flow_budget_bits
+    if caps is not None and not isinstance(caps, dict):
+        return reject("invalid capacity map")
+    if flows is not None and (not has_mux or not isinstance(flows, dict)):
+        return reject("flow budgets require a multiplexing policy")
+
+    invalid = set()
+    taken = set()
+    for uid, indices in raw.ue_prbs.items():
+        if not _is_index(uid) or uid not in eligible:
+            return reject("unknown UE")
+        if not isinstance(indices, tuple if proposal else list) or any(
+            not _is_index(rb) or rb >= grid.rb_per_slot for rb in indices
+        ):
+            invalid.add(uid)
+            continue
+        blocks = set(indices)
+        if len(blocks) != len(indices) or (blocks and uid not in grid.granted):
+            invalid.add(uid)
+        if proposal:
+            if not blocks <= grid.free or blocks & taken:
+                return reject("occupied or overlapping PRBs")
+            groups = {rb // grid.rbg_size() for rb in blocks}
+            if any(not blocks.issuperset(grid.rbg_indices(i)) for i in groups):
+                return reject("incomplete RBG")
+            taken.update(blocks)
+        elif blocks != grid.acquired.get(uid, set()):
+            invalid.add(uid)
+    invalid.update(grid.acquired.keys() - raw.ue_prbs.keys())
+    if views.max_dl_ue_tti and len(grid.granted) > views.max_dl_ue_tti:
+        return reject("UE quota exceeded")
+    for uid, bits in (caps or {}).items():
+        if not _is_index(uid) or uid not in eligible:
+            return reject("invalid capacity owner")
+        if not _is_index(bits) or bool(bits) != bool(raw.ue_prbs.get(uid)):
+            invalid.add(uid)
+    totals = {}
+    for key, bits in (flows or {}).items():
+        if not isinstance(key, tuple) or len(key) != 2 or not all(_is_index(k) for k in key):
+            return reject("invalid flow key")
+        uid, qci = key
+        if uid not in grid.granted or not _is_index(bits):
+            return reject("invalid flow owner or budget")
+        if proposal and not any(b.qci == qci for b in views.buffers.get_status(uid)):
+            return reject("unknown QCI")
+        totals[uid] = totals.get(uid, 0) + bits
+    for uid, bits in totals.items():
+        if uid in invalid:
+            continue
+        limit = (
+            len(raw.ue_prbs.get(uid, ())) * _wb_bits_per_rb(uid, views)
+            if proposal
+            else (caps or {}).get(uid, 0)
+        )
+        if bits > limit:
+            invalid.add(uid)
+    if proposal:
+        if invalid or not taken:
+            return reject("empty or inconsistent proposal")
+        return AllocationResult(
+            {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, flow_budget_bits=flows
+        )
+    if invalid:
+        logging.getLogger(__name__).warning("TTI %s rejected UE %s", views.tti, invalid)
+        for uid in invalid:
+            grid.release_user(uid)
+            raw.ue_prbs[uid] = []
+            if caps is not None:
+                caps.pop(uid, None)
+        if flows is not None:
+            raw.flow_budget_bits = {k: v for k, v in flows.items() if k[0] not in invalid}
+    return raw
