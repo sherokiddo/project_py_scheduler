@@ -2029,163 +2029,12 @@ class FDxFairGreedyScheduler(SchedulerInterface):
         return allocation
 
 class FDxProportionalFairScheduler(SchedulerInterface):
-    """
-    Frequency Domain Proportional Fair (FD-PF) Scheduler.
+    """PF с пересчётом метрики для каждого RBG."""
 
-    Реализует классическую PF-метрику в частотной плоскости (FD):
-    победителем каждого RBG становится UE с максимальным отношением
-    мгновенной достижимой скорости к исторической средней пропускной способности.
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", FDProportionalFairRanker, FDProportionalFairAllocator)
 
-    Алгоритм (три этапа в рамках одного TTI):
-        1. _calculate_priorities:
-               Вычисляет WB PF-метрику для упорядочивания PDCCH-очереди.
-               priority_j = R_j(WB, t) / T_j(t)
-               Используется только в form_priority_list и allocate_pdcch —
-               определяет порядок выдачи CCE при их нехватке.
-
-        2. _apply_pdsch_estimation:
-               Пропускается. FD per-RBG цикл самостоятельно контролирует
-               использование RB — WB-оценка ёмкости некорректна для FD.
-
-        3. _allocate_pdsch:
-               Per-RBG FD-PF выбор победителя по SB CQI.
-               Для каждого RBG k:
-                   j* = argmax_j [ R_j(k, t) / T_j(t) ]
-               R_j(k, t) вычисляется по sb_cqi[k] через AMC,
-               fallback на WB CQI при отсутствии SB-отчёта.
-               T_j(t) фиксирована на весь TTI — пересчёт только между TTI.
-
-    Args:
-        ltegrid           : Экземпляр LTE Grid.
-        bs                : Экземпляр Base Station.
-        maxdluetti        : Максимум UE на один TTI. По умолчанию None.
-        pcfich            : Значение PCFICH (1, 2 или 3). По умолчанию 2.
-        maxdlcceallowance : Ограничение CCE для DL UE-specific PDCCH.
-                            По умолчанию None (= totalcce).
-        verbosepdcch      : Verbose-логирование PDCCHManager. По умолчанию False.
-        enablewindow      : Включить sliding window. По умолчанию True.
-        windowsize        : Размер окна планирования в TTI. По умолчанию 100.
-        verbose           : Verbose-логирование планировщика. По умолчанию False.
-    """
-
-    def __init__(self, lte_grid, bs, **kwargs):
-        """Инициализация FD_PF scheduler."""
-        super().__init__(
-            lte_grid=lte_grid,
-            bs=bs,
-            **kwargs)
-        self.prefilter_strategy = PassThroughPrefilter("FD-PF per-RBG selection")
-
-    def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Args:
-            windowed_ues : UE после filter_by_window (window_size уже применён
-                           базовым классом до вызова этого метода).
-            tti          : Текущий TTI.
-
-        Returns:
-            List[Dict]: windowed_ues с заполненными 'priority' и 'instant_rate'.
-        """
-        for user in windowed_ues:
-            ue_id = user['UE_ID']
-            cqi = self._get_wb_cqi(ue_id)
-            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
-            instant_rate = self.lte_grid.rb_per_slot * bits_per_rb
-
-            avg_throughput = user['ue'].average_throughput
-
-            denom = max(avg_throughput / 1000.0, 1e-6)
-            pf_metric = instant_rate / denom
-
-            user['priority']     = pf_metric
-            user['instant_rate'] = instant_rate
-
-            if self.verbose:
-                print(f"SCHEDULER.FDxProportionalFair TTI {tti}: "
-                      f"UE {ue_id} | CQI={cqi} | "
-                      f"InstRate={instant_rate} bits/TTI | "
-                      f"AvgTput={avg_throughput:.1f} bps | "
-                      f"PF={pf_metric:.4f}")
-
-        if self.verbose:
-            avg_pf = (sum(u['priority'] for u in windowed_ues) / len(windowed_ues)
-                      if windowed_ues else 0.0)
-            print(f"SCHEDULER.FDxProportionalFair TTI {tti}: "
-                  f"Priority calc {len(windowed_ues)} UE, avg PF={avg_pf:.4f}")
-
-        return windowed_ues
-
-    def _allocate_pdsch(self, tti: int,
-                        ues_with_pdcch: List[Dict],
-                        eligible_ues: List[Dict]):
-
-        allocation = {u['UE_ID']: [] for u in eligible_ues}
-        self._last_ue_capacity_bits = {}
-
-        if not ues_with_pdcch:
-            return allocation
-
-        remaining_buffer = {u['UE_ID']: u.get('bs_buffer_size', 0) * 8 for u in ues_with_pdcch}
-
-        rbg_size  = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        for rbg_idx in range(total_rbg):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            rb_indices      = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-            rbg_width       = len(rb_indices)
-            best_user       = None
-            best_metric     = -1.0
-            best_rbg_bits   = 0
-            best_rb_indices: List[int] = []
-
-            for user in ues_with_pdcch:
-                ue_id = user['UE_ID']
-                if remaining_buffer[ue_id] <= 0:
-                    continue
-
-                cqi = _resolve_rbg_cqi(
-                    self._get_sb_cqi(ue_id), rbg_idx, self._get_wb_cqi(ue_id)
-                )
-                if cqi <= 0:
-                    continue
-
-                bits_per_rb = self.amc_view.bits_per_rb(cqi)
-                r_j_k       = rbg_width * bits_per_rb
-
-                avg_tput = user['ue'].average_throughput
-                denom    = max(avg_tput / 1000.0, 1e-6)
-                metric   = r_j_k / denom
-
-                if metric > best_metric:
-                    best_metric     = metric
-                    best_user       = user
-                    best_rbg_bits   = r_j_k
-                    best_rb_indices = rb_indices
-
-            if best_user is None:
-                continue
-
-            best_ueid = best_user['UE_ID']
-            ok = self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, best_ueid)
-            if not ok:
-                continue
-
-            allocation[best_ueid].extend(best_rb_indices)
-            remaining_buffer[best_ueid] = max(0, remaining_buffer[best_ueid] - best_rbg_bits)
-            self._last_ue_capacity_bits[best_ueid] = (
-                self._last_ue_capacity_bits.get(best_ueid, 0) + best_rbg_bits
-            )
-
-        if self.verbose:
-            allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
-            total_rb = sum(len(rbs) for rbs in allocation.values())
-            print(f"SCHEDULER.FDxProportionalFair TTI {tti} PDSCH "
-                  f"{allocated_ues} UE, {total_rb} RB total")
-
-        return allocation
 
 class BasicQosAwareScheduler(SchedulerInterface):
     """
@@ -3578,6 +3427,36 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
             )
 
         return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+
+class FDProportionalFairRanker(ProportionalFairRanker):
+    """Стратегия ранжирования FD Proportional Fair с SB-осведомлённостью (M6b)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ()
+
+
+class FDProportionalFairAllocator(FDPerRBGAllocator):
+    """Частотно-селективный per-RBG аллокатор Proportional Fair (M6b)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    uses_rr_state: bool = False
+    _prefilter_reason: str = "FD-PF per-RBG selection"
+    _log_tag: str = "FDxProportionalFair"
+    __slots__ = ()
+
+    def _score_candidate(
+        self,
+        user: Dict,
+        cqi: int,
+        rbg_width: int,
+        views: SchedulingViews,
+    ) -> Tuple[float, Optional[int]]:
+        """Рассчитать per-RBG PF-метрику r_j_k / max(avg_tput / 1000, 1e-6)."""
+        r_j_k = rbg_width * views.amc.bits_per_rb(cqi)
+        avg_tput = views.stats.ue_throughput(user["UE_ID"])
+        denom = max(avg_tput / 1000.0, 1e-6)
+        return r_j_k / denom, r_j_k
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
