@@ -1854,248 +1854,36 @@ class FDxProportionalFairScheduler(SchedulerInterface):
 
 
 class BasicQosAwareScheduler(SchedulerInterface):
-    """
-    Basic QoS-Aware Scheduler.
+    """Группировка по HOL с приоритетом GBR, метрика Coita или PF."""
 
-    Реализация базового QoS-ориентированный планировщика, предназначенного для 
-    работы с одним потоком (bearer) на абонента. При использовании нескольких
-    потоков для пользователя возможна некорректная работа алгоритма.
-    
-    Алгоритм:
-        1. _calculate_priorities:
-            Вычисление метрики приоритета для упорядочивания PDCCH-очереди.
-            Наибольший приоритет отдаётся абоненту с GBR DRB с большим значением
-            HOL delay.
-        2. _apply_pdsch_estimation:
-            Пропускается (PassThroughPrefilter). Per-RBG цикл самостоятельно
-            контролирует использование RB.
-        3. _allocate_pdsch:
-            RBG отдаётся потоку с наивысшей метрикой:
-                metric = hol_delay * gbr_weight * cqa_metric
-            cqa_metric может расчитываться по двум различным способам: Coita 
-            metric и PF metric.
+    @staticmethod
+    def _descriptor() -> Tuple:
+        return ("pair", BasicQosAwareRanker, BasicQosAwareAllocator)
 
-    """
     def __init__(self, lte_grid, bs, grouping_parameter=50, metric_mode="coita", **kwargs):
-        """
-        Инициализация Basic QoS-Aware Scheduler.
-
-        Args:
-            lte_grid: Экземпляр LTE Grid.
-            bs: Экземпляр Base Station.
-            grouping_parameter: Параметр группировки потоков. По умолчанию 50.
-            metric_mode: Способ расчёта CQA метрики. По умолчанию "coita".
-            max_dl_ue_tti: Максимум UE за TTI По умолчанию None.
-            pcfich: PCFICH значение. По умолчанию 2.
-            max_dl_cce_allowance: Лимит CCE. По умолчанию None.
-            verbose_pdcch: Отладочный вывод для PDCCH. По умолчанию False.
-            enable_window: Включить скользящее окно. По умолчанию True.
-            window_size: Размер окна в TTI. По умолчанию 100.
-            verbose: Отладочный вывод для планировщика. По умолчанию False.
-
-        """
-        super().__init__(
-            lte_grid=lte_grid,
-            bs=bs,
-            **kwargs)
-        
+        super().__init__(lte_grid, bs, **kwargs)
         self.grouping_parameter = grouping_parameter
         self.metric_mode = metric_mode
-        self.prefilter_strategy = PassThroughPrefilter("BasicQoS per-RBG selection")
-    
-    def _calculate_priorities(self, windowed_ues: List[Dict], tti: int) -> List[Dict]:
-        """
-        Вычисление метрики приоритета для упорядочивания PDCCH-очереди.
 
-        Args:
-            windowed_ues (List[Dict]): Список пользователей после filter_by_window.
-            tti (int): Текущий TTI.
+    @property
+    def grouping_parameter(self):
+        return self._ranker.grouping_parameter
 
-        Returns:
-            List[Dict]: Список пользователей с расчитанной метрикой.
+    @grouping_parameter.setter
+    def grouping_parameter(self, value):
+        if value <= 0:
+            raise ValueError("grouping_parameter must be positive")
+        self._ranker.grouping_parameter = self._allocator.grouping_parameter = value
 
-        """
-        buffer_manager = self.lte_grid.bs.buffer_manager
+    @property
+    def metric_mode(self):
+        return self._allocator.metric_mode
 
-        for user in windowed_ues:
-            ue_id = user['UE_ID']
-
-            best_gbr_group = -1
-            best_non_gbr_group = -1
-
-            buffer_status_list = buffer_manager.get_buffer_status(ue_id)
-
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size <= 0:
-                    continue
-
-                group = buffer_status.hol_delay // self.grouping_parameter
-
-                if GLOBALS.is_gbr(buffer_status.qci):
-                    best_gbr_group = max(best_gbr_group, group)
-                else:
-                    best_non_gbr_group = max(best_non_gbr_group, group)
-
-            if best_gbr_group >= 0:
-                user['priority'] = 1_000_000 + best_gbr_group
-            elif best_non_gbr_group >= 0:
-                user['priority'] = best_non_gbr_group
-            else:
-                user['priority'] = 0
-
-        return windowed_ues
-    
-    def _allocate_pdsch(self, tti: int, ues_with_pdcch: List[Dict],
-                        eligible_ues: List[Dict]) -> Dict[int, List[int]]:
-        """
-        Распределение PDSCH ресурсов (RBG) между UE.
-
-        Args:
-            tti (int): Текущий TTI.
-            ues_with_pdcch (List[Dict]): Список пользователей с успешно выделенным 
-            PDCCH.
-            eligible_ues (List[Dict]): Все eligible пользователи.
-
-        Returns:
-            Dict[int, List[int]]: Allocation map (UE_ID -> список freq_idx).
-
-        """
-        allocation = {u['UE_ID']: [] for u in eligible_ues}
-        self._last_ue_capacity_bits = {}
-
-        if not ues_with_pdcch:
-            return allocation
-        
-        users_by_id = {u['UE_ID']: u for u in ues_with_pdcch}
-        remaining_buffer = {u['UE_ID']: u.get('bs_buffer_size', 0) * 8 for u in ues_with_pdcch}
-
-        buffer_manager = self.lte_grid.bs.buffer_manager
-
-        GbrHOLgroup = {}
-        nonGbrHOLgroup = {}
-        HOLdelays = {}
-
-        for user in ues_with_pdcch:
-            ue_id = user['UE_ID']
-            buffer_status_list = buffer_manager.get_buffer_status(ue_id)
-
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size <= 0:
-                    continue
-
-                hol_delay = buffer_status.hol_delay
-                group = hol_delay // self.grouping_parameter
-
-                group_ue_qci = (ue_id, buffer_status.qci)
-                target_group = (GbrHOLgroup if GLOBALS.is_gbr(buffer_status.qci) 
-                                else nonGbrHOLgroup)
-                target_group.setdefault(group, []).append(group_ue_qci)
-                HOLdelays[group_ue_qci] = hol_delay
-
-        rbg_size  = self.lte_grid.GET_RBG_SIZE()
-        total_rbg = (self.lte_grid.rb_per_slot + rbg_size - 1) // rbg_size
-
-        for rbg_idx in range(total_rbg):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
-                break
-
-            rb_indices = self.lte_grid.GET_RBG_INDICES(rbg_idx)
-            rbg_width = len(rb_indices)
-            best_metric = -1.0
-            best_flow_user = (None, 0)
-            best_user_cqi = 0
-
-            GbrHOLgroup = {grp: flows for grp, flows in GbrHOLgroup.items() if flows}
-            nonGbrHOLgroup = {grp: flows for grp, flows in nonGbrHOLgroup.items() if flows}
-
-            if GbrHOLgroup:
-                max_group = max(GbrHOLgroup)
-                selected_group_map = GbrHOLgroup
-                selected_group = GbrHOLgroup[max_group]
-            elif nonGbrHOLgroup:
-                max_group = max(nonGbrHOLgroup)
-                selected_group_map = nonGbrHOLgroup
-                selected_group = nonGbrHOLgroup[max_group]
-            else:
-                break
-
-            for ue_id, qci in selected_group:
-                user = users_by_id[ue_id]
-
-                # GBR weight calculation
-                if GLOBALS.is_gbr(qci):
-                    gbr_value = GLOBALS.QCI_PROFILES[qci].get("gbr")
-                    avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                    denom = 1.0 if avg_tput <= 0 else avg_tput
-                    gbr_weight = gbr_value / denom
-                else:
-                    gbr_weight = 1
-
-                sb_cqi_list = self._get_sb_cqi(ue_id)
-
-                if self.metric_mode == "coita":
-                    if (
-                        isinstance(sb_cqi_list, list)
-                        and rbg_idx < len(sb_cqi_list)
-                        and _is_valid_cqi(sb_cqi_list[rbg_idx])
-                    ):
-                        cqi_sum = sum(v for v in sb_cqi_list if _is_valid_cqi(v))
-                        cqi = sb_cqi_list[rbg_idx]
-                        cqa_metric = cqi / cqi_sum
-                    else:
-                        cqi = self._get_wb_cqi(ue_id)
-                        if not _is_valid_cqi(cqi):
-                            continue
-                        cqa_metric = cqi
-
-                elif self.metric_mode == "pf":
-                    cqi = _resolve_rbg_cqi(
-                        sb_cqi_list, rbg_idx, self._get_wb_cqi(ue_id)
-                    )
-                    if cqi <= 0:
-                        continue
-
-                    bits_per_rb = self.amc_view.bits_per_rb(cqi)
-                    r_j_k = rbg_width * bits_per_rb
-                    avg_tput = buffer_manager.qci_tput_tracker.get_average_throughput(ue_id, qci)
-                    denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
-                    cqa_metric = r_j_k / denom
-
-                hol_delay = HOLdelays.get((ue_id, qci))
-                if hol_delay == 0:
-                    hol_delay = 1
-
-                metric = hol_delay * gbr_weight * cqa_metric
-
-                if metric > best_metric:
-                    best_metric = metric
-                    best_flow_user = (ue_id, qci)
-                    best_user_cqi = cqi
-
-            best_ue_id, qci = best_flow_user
-            if best_ue_id is None:
-                continue
-
-            allocate_rbg = self.lte_grid.ALLOCATE_RBG(tti, rbg_idx, best_ue_id)
-            if not allocate_rbg:
-                continue
-            
-            allocation[best_ue_id].extend(rb_indices)
-
-            bits_per_rb = self.amc_view.bits_per_rb(best_user_cqi)
-            allocated_rbs_size = rbg_width * bits_per_rb
-            remaining_buffer[best_ue_id] = max(0, remaining_buffer[best_ue_id] - allocated_rbs_size)
-            self._last_ue_capacity_bits[best_ue_id] = (
-                self._last_ue_capacity_bits.get(best_ue_id, 0) + allocated_rbs_size
-            )
-
-            if remaining_buffer[best_ue_id] <= 0:
-                if best_flow_user in selected_group:
-                    selected_group.remove(best_flow_user)
-                if not selected_group:
-                    selected_group_map.pop(max_group, None)
-        
-        return allocation
+    @metric_mode.setter
+    def metric_mode(self, value):
+        if value not in ("coita", "pf"):
+            raise ValueError("metric_mode must be coita or pf")
+        self._allocator.metric_mode = value
 
 
 class QosAwareScheduler(SchedulerInterface):
@@ -2681,7 +2469,7 @@ class LegacyStatsView:
         return GLOBALS.QCI_PROFILES.get(qci, {}).get("gbr")
 
     def is_gbr(self, qci: int, ue_id: Optional[int] = None, lcid: Optional[int] = None) -> bool:
-        return self.gbr_of(qci, ue_id=ue_id, lcid=lcid) is not None
+        return GLOBALS.is_gbr(qci)
 
     def delay_budget_of(self, qci: int) -> int:
         return QCI(qci).get_delay_budget()
@@ -3433,6 +3221,194 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
             )
 
         return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+
+
+class BasicQosAwareRanker:
+    """Стратегия ранжирования BasicQosAware по GBR/non-GBR и HOL-группам (M7a)."""
+
+    channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    __slots__ = ("grouping_parameter",)
+
+    def __init__(self, grouping_parameter: int = 50) -> None:
+        if grouping_parameter <= 0:
+            raise ValueError(
+                f"grouping_parameter must be positive, got {grouping_parameter}"
+            )
+        self.grouping_parameter = grouping_parameter
+
+    def rank(
+        self,
+        windowed_ues: List[Dict],
+        views: SchedulingViews,
+        state: ReadOnlyStateView,
+    ) -> List[Dict]:
+        """Рассчитать приоритеты PDCCH-очереди по max HOL-группе (GBR > non-GBR)."""
+        for user in windowed_ues:
+            ue_id = user["UE_ID"]
+            best_gbr_group = -1
+            best_non_gbr_group = -1
+
+            for buffer_status in views.buffers.get_status(ue_id):
+                if buffer_status.buffer_size <= 0:
+                    continue
+                group = buffer_status.hol_delay // self.grouping_parameter
+                if views.stats.is_gbr(
+                    buffer_status.qci, ue_id=ue_id, lcid=buffer_status.lcid
+                ):
+                    best_gbr_group = max(best_gbr_group, group)
+                else:
+                    best_non_gbr_group = max(best_non_gbr_group, group)
+
+            if best_gbr_group >= 0:
+                user["priority"] = 1_000_000 + best_gbr_group
+            elif best_non_gbr_group >= 0:
+                user["priority"] = best_non_gbr_group
+            else:
+                user["priority"] = 0
+
+        return windowed_ues
+
+
+class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
+    """Распределение RBG для BasicQosAwareScheduler с учётом очередей по QCI."""
+
+    channel_awareness = ("WB", "SB")
+
+    def __init__(self, grouping_parameter=50, metric_mode="coita"):
+        if grouping_parameter <= 0:
+            raise ValueError("grouping_parameter must be positive")
+        if metric_mode not in ("coita", "pf"):
+            raise ValueError("metric_mode must be coita or pf")
+        self.grouping_parameter = grouping_parameter
+        self.metric_mode = metric_mode
+        self.prefilter_strategy = PassThroughPrefilter("BasicQoS per-RBG selection")
+
+    def allocate_result(self, tti, ues_with_pdcch, eligible_ues, views, state) -> AllocationResult:
+        allocation = {u['UE_ID']: [] for u in eligible_ues}
+        capacity_bits = {}
+
+        if not ues_with_pdcch:
+            return AllocationResult(allocation, capacity_bits)
+
+        remaining_buffer = {u['UE_ID']: u.get('bs_buffer_size', 0) * 8 for u in ues_with_pdcch}
+
+        gbr_groups = {}
+        non_gbr_groups = {}
+        hol_delays = {}
+
+        for user in ues_with_pdcch:
+            ue_id = user['UE_ID']
+            buffer_status_list = views.buffers.get_status(ue_id)
+
+            for buffer_status in buffer_status_list:
+                if buffer_status.buffer_size <= 0:
+                    continue
+
+                hol_delay = buffer_status.hol_delay
+                group = hol_delay // self.grouping_parameter
+
+                group_ue_qci = (ue_id, buffer_status.qci)
+                target_group = (gbr_groups if views.stats.is_gbr(buffer_status.qci)
+                                else non_gbr_groups)
+                target_group.setdefault(group, []).append(group_ue_qci)
+                hol_delays[group_ue_qci] = hol_delay
+
+        for rbg_idx in range(_total_rbgs(views.grid)):
+            if all(buf <= 0 for buf in remaining_buffer.values()):
+                break
+
+            rb_indices = views.grid.rbg_indices(rbg_idx)
+            rbg_width = len(rb_indices)
+            best_metric = -1.0
+            best_flow_user = (None, 0)
+            best_user_cqi = 0
+
+            if gbr_groups:
+                max_group = max(gbr_groups)
+                selected_group_map = gbr_groups
+                selected_group = gbr_groups[max_group]
+            elif non_gbr_groups:
+                max_group = max(non_gbr_groups)
+                selected_group_map = non_gbr_groups
+                selected_group = non_gbr_groups[max_group]
+            else:
+                break
+
+            for ue_id, qci in selected_group:
+
+                if views.stats.is_gbr(qci):
+                    gbr_value = views.stats.gbr_of(qci)
+                    avg_tput = views.stats.qci_throughput(ue_id, qci)
+                    denom = 1.0 if avg_tput <= 0 else avg_tput
+                    gbr_weight = gbr_value / denom
+                else:
+                    gbr_weight = 1
+
+                sb_cqi_list = views.cqi.get_sb(ue_id)
+
+                if self.metric_mode == "coita":
+                    if (
+                        isinstance(sb_cqi_list, list)
+                        and rbg_idx < len(sb_cqi_list)
+                        and _is_valid_cqi(sb_cqi_list[rbg_idx])
+                    ):
+                        cqi_sum = sum(v for v in sb_cqi_list if _is_valid_cqi(v))
+                        cqi = sb_cqi_list[rbg_idx]
+                        cqa_metric = cqi / cqi_sum
+                    else:
+                        cqi = views.cqi.get_wb(ue_id)
+                        if not _is_valid_cqi(cqi):
+                            continue
+                        cqa_metric = cqi
+
+                elif self.metric_mode == "pf":
+                    cqi = _resolve_rbg_cqi(
+                        sb_cqi_list, rbg_idx, views.cqi.get_wb(ue_id)
+                    )
+                    if cqi <= 0:
+                        continue
+
+                    bits_per_rb = views.amc.bits_per_rb(cqi)
+                    r_j_k = rbg_width * bits_per_rb
+                    avg_tput = views.stats.qci_throughput(ue_id, qci)
+                    denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
+                    cqa_metric = r_j_k / denom
+
+                hol_delay = hol_delays.get((ue_id, qci))
+                if hol_delay == 0:
+                    hol_delay = 1
+
+                metric = hol_delay * gbr_weight * cqa_metric
+
+                if metric > best_metric:
+                    best_metric = metric
+                    best_flow_user = (ue_id, qci)
+                    best_user_cqi = cqi
+
+            best_ue_id, qci = best_flow_user
+            if best_ue_id is None:
+                continue
+
+            allocate_rbg = views.grid.allocate_rbg(tti, rbg_idx, best_ue_id)
+            if not allocate_rbg:
+                continue
+
+            allocation[best_ue_id].extend(rb_indices)
+
+            bits_per_rb = views.amc.bits_per_rb(best_user_cqi)
+            allocated_rbs_size = rbg_width * bits_per_rb
+            remaining_buffer[best_ue_id] = max(0, remaining_buffer[best_ue_id] - allocated_rbs_size)
+            capacity_bits[best_ue_id] = (
+                capacity_bits.get(best_ue_id, 0) + allocated_rbs_size
+            )
+
+            if remaining_buffer[best_ue_id] <= 0:
+                if best_flow_user in selected_group:
+                    selected_group.remove(best_flow_user)
+                if not selected_group:
+                    selected_group_map.pop(max_group, None)
+
+        return AllocationResult(allocation, capacity_bits)
 
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
