@@ -126,7 +126,7 @@ import math
 from dataclasses import dataclass, field
 from BS_MODULE import BaseStation
 from TRAFFIC_MODEL import QCI
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 @dataclass(slots=True)
 class SchedulingGrant:
@@ -203,6 +203,11 @@ class SchedulingGrant:
 #==============================================================================
 
 
+def default_lcid_for_bearer(bearer_id: int) -> int:
+    """Сопоставить DRB и LCID по принятому в проекте смещению для SRB."""
+    return bearer_id + GLOBALS.SRB_LCID_OFFSET
+
+
 def _resolve_rbg_cqi(sb_cqi_list: Any, rbg_idx: int, wb_cqi: int) -> int:
     """Вернуть валидный SB CQI (1..15) для RBG либо fallback на WB CQI (иначе 0)."""
     if isinstance(sb_cqi_list, list) and rbg_idx < len(sb_cqi_list):
@@ -268,7 +273,9 @@ class SchedulerInterface:
             algorithm: Имя алгоритма ('BestCQI', 'ProportionalFair', 'RoundRobin')
             lte_grid: Ресурсная сетка LTE
             bs: Базовая станция
-            **kwargs: Параметры планировщика (max_dl_ue_tti, verbose, etc.)
+            **kwargs: Параметры планировщика. Для нестандартной нумерации
+                LC вызывающая сторона передаёт lcid_for_bearer(bearer_id).
+                Правило действует для всех Layered Buffer этого Scheduler.
 
         Returns:
             SchedulerInterface: Экземпляр конкретного планировщика
@@ -346,7 +353,9 @@ class SchedulerInterface:
                  verbose_pdcch=False,
                  window_size=100,
                  enable_window=True,
-                 verbose = False):
+                 verbose=False,
+                 *,
+                 lcid_for_bearer: Callable[[int], int] = default_lcid_for_bearer):
 
         self.lte_grid = lte_grid
         self.lte_grid.SET_BS(bs)
@@ -381,13 +390,14 @@ class SchedulerInterface:
         self.last_ue_transmitted_bits = {}
         self._last_ue_capacity_bits: Dict[int, int] = {}
         self.last_dl_batch = None
-        self._lc_offsets: Dict[int, int] = {}
+        self._last_served_lcid: Dict[int, int] = {}
+        self._lcid_for_bearer = lcid_for_bearer
         buffers = bs.buffer_manager
         self._dl_processor = DlBufferProcessor(
             buffers,
             self.amc,
             prb_limit=lte_grid.rb_per_slot,
-            lcid_for_bearer=None if bs.use_simple_buffer else buffers._get_lcid_from_bearer_id,
+            lcid_for_bearer=None if bs.use_simple_buffer else self._lcid_for_bearer,
         )
 
         self.cqi_map: Dict[int, CQIMap] = {}
@@ -433,10 +443,10 @@ class SchedulerInterface:
         bs = self.lte_grid.bs
         buffers = bs.buffer_manager
         if buffers is not self._dl_processor.buffers:
-            lcid_for_bearer = None if bs.use_simple_buffer else buffers._get_lcid_from_bearer_id
+            lcid_for_bearer = None if bs.use_simple_buffer else self._lcid_for_bearer
             self._dl_processor.buffers = buffers
             self._dl_processor.lcid_for_bearer = lcid_for_bearer
-            self._lc_offsets.clear()
+            self._last_served_lcid.clear()
 
         t_sch_start = time.perf_counter()
         self._last_tti = tti
@@ -873,7 +883,8 @@ class SchedulerInterface:
         Simple Buffer получает один грант на весь бюджет. В Layered Buffer
         каждому непустому LC выделяется целая часть равной доли бюджета.
         Если байтов меньше, чем непустых LC, очередные каналы получают по
-        одному байту. Позиция следующего канала сохраняется отдельно для UE.
+        одному байту в порядке возрастания LCID с переходом к началу.
+        Для каждого UE запоминается последний обслуженный LCID.
 
         Args:
             tb_size: Бюджет полезной нагрузки в байтах.
@@ -922,9 +933,11 @@ class SchedulerInterface:
             num_bytes_per_lc = tb_size // len(active)
             if num_bytes_per_lc == 0:
                 ue_id = active[0].ue_id
-                start = self._lc_offsets.get(ue_id, 0) % len(active)
-                self._lc_offsets[ue_id] = (start + tb_size) % len(active)
-                active = (active[start:] + active[:start])[:tb_size]
+                last_lcid = self._last_served_lcid.get(ue_id, -1)
+                # Сначала LCID строго больше последнего, затем начало следующего круга.
+                active.sort(key=lambda status: (status.lcid <= last_lcid, status.lcid))
+                active = active[:tb_size]
+                self._last_served_lcid[ue_id] = active[-1].lcid
                 num_bytes_per_lc = 1
 
             return [
