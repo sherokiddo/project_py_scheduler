@@ -6,7 +6,9 @@ from numbers import Integral
 from .contracts import (
     AllocationProposal,
     AllocationResult,
+    LegacyAllocationAdapter,
     LegacyGridView,
+    _resolve_rbg_cqi,
     _total_rbgs,
     _wb_bits_per_rb,
 )
@@ -26,8 +28,13 @@ class _AllocationGridView(LegacyGridView):
         self.tti = tti
         self.granted = granted
         self.acquired = {}
-        self.free = set(self.snapshot_free(tti))
+        self.free = set(super().snapshot_free(tti))
         self.total_groups = _total_rbgs(self)
+
+    def snapshot_free(self, tti):
+        if tti == self.tti:
+            return tuple(sorted(self.free))
+        return super().snapshot_free(tti)
 
     def allocate_rbg(self, tti, rbg_idx, ue_id):
         if (
@@ -51,8 +58,16 @@ class _AllocationGridView(LegacyGridView):
         return True
 
     def release_user(self, uid):
-        for i in sorted({rb // self.rbg_size() for rb in self.acquired.pop(uid, ())}):
-            self._grid.RELEASE_RBG(self.tti, i)
+        blocks = self.acquired.get(uid)
+        if not blocks:
+            return
+        for i in sorted({rb // self.rbg_size() for rb in blocks}):
+            if not self._grid.RELEASE_RBG(self.tti, i):
+                raise RuntimeError(f"Failed to release RBG {i} for UE {uid}")
+            group = self.rbg_indices(i)
+            blocks.difference_update(group)
+            self.free.update(group)
+        del self.acquired[uid]
 
     def commit(self, plan):
         """Применять проверенный план последовательно. При отказе снять свои выдачи."""
@@ -65,7 +80,21 @@ class _AllocationGridView(LegacyGridView):
         return True
 
 
-def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux):
+def _capacity_bits(uid, indices, grid, views, subband):
+    """Проверить бюджет по AMC с учётом ширины последней группы."""
+    if not subband:
+        return len(indices) * _wb_bits_per_rb(uid, views)
+    sb = views.cqi.get_sb(uid)
+    wb = views.cqi.get_wb(uid)
+    total = 0
+    for i in {rb // grid.rbg_size() for rb in indices}:
+        cqi = _resolve_rbg_cqi(sb, i, wb)
+        if cqi:
+            total += len(grid.rbg_indices(i)) * views.amc.bits_per_rb(cqi)
+    return total
+
+
+def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux, subband=True):
     """Для пары сверить результат с выдачами, для плана — со свободными RBG."""
 
     def reject(reason):
@@ -74,10 +103,17 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux):
             grid.release_user(owner)
         return AllocationResult({uid: [] for uid in eligible})
 
-    expected = AllocationProposal if proposal else AllocationResult
-    if not isinstance(raw, expected) or not isinstance(raw.ue_prbs, dict):
+    if proposal:
+        if not isinstance(raw, AllocationProposal):
+            return reject("invalid proposal")
+    else:
+        try:
+            raw = LegacyAllocationAdapter.normalize(raw)
+        except TypeError as exc:
+            return reject(str(exc))
+    if not isinstance(raw.ue_prbs, dict):
         return reject("invalid allocation structure")
-    caps = None if proposal else raw.ue_capacity_bits
+    caps = {} if proposal else raw.ue_capacity_bits
     flows = raw.flow_budget_bits
     if caps is not None and not isinstance(caps, dict):
         return reject("invalid capacity map")
@@ -124,21 +160,28 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux):
         if proposal and not any(b.qci == qci for b in views.buffers.get_status(uid)):
             return reject("unknown QCI")
         totals[uid] = totals.get(uid, 0) + bits
-    for uid, bits in totals.items():
+    if subband and caps is None:
+        caps = {}
+        raw.ue_capacity_bits = caps
+    for uid in raw.ue_prbs.keys() | totals.keys():
         if uid in invalid:
             continue
-        limit = (
-            len(raw.ue_prbs.get(uid, ())) * _wb_bits_per_rb(uid, views)
-            if proposal
-            else (caps or {}).get(uid, 0)
-        )
-        if bits > limit:
+        indices = raw.ue_prbs.get(uid)
+        if not indices:
+            if totals.get(uid, 0):
+                invalid.add(uid)
+            continue
+        if caps is None and not flows:
+            continue
+        physical = _capacity_bits(uid, indices, grid, views, subband)
+        limit = caps.setdefault(uid, physical) if caps is not None else physical
+        if not 0 < limit <= physical or totals.get(uid, 0) > limit:
             invalid.add(uid)
     if proposal:
         if invalid or not taken:
             return reject("empty or inconsistent proposal")
         return AllocationResult(
-            {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, flow_budget_bits=flows
+            {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, caps, flows
         )
     if invalid:
         logging.getLogger(__name__).warning("TTI %s rejected UE %s", views.tti, invalid)

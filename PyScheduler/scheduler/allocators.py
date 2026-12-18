@@ -47,7 +47,7 @@ class TDGreedyAllocator(ResourceAllocator):
             rate = _wb_bits_per_rb(uid, views)
             bits_by_ue[uid] = rate
             remaining_buffer[uid] = (
-                user.get("bs_buffer_size", 0) * 8 if rate > 0 else 0
+                GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0)) if rate > 0 else 0
             )
         total_rbg = _total_rbgs(views.grid)
         # После опустошения очереди возвращаться к ней в этом TTI не нужно.
@@ -203,7 +203,6 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD per-RBG selection"
     _log_tag: str = "FD_BestCQI"
-    _balance_prbs_on_tie = False
     __slots__ = ()
 
     def __init__(self):
@@ -234,7 +233,7 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
             return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
         remaining_buffer = {
-            user["UE_ID"]: user.get("bs_buffer_size", 0) * 8
+            user["UE_ID"]: GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0))
             for user in ues_with_pdcch
         }
         sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
@@ -264,14 +263,7 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
                 metric, precomputed_bits = self._score_candidate(
                     user, cqi, rbg_width, views
                 )
-                # Учитываем только успешно выданные PRB текущего TTI.
-                # При равной выдаче сохраняем исходный порядок PDCCH.
-                if metric > best_metric or (
-                    metric == best_metric
-                    and self._balance_prbs_on_tie
-                    and best_user is not None
-                    and len(allocation[ue_id]) < len(allocation[best_user["UE_ID"]])
-                ):
+                if metric > best_metric:
                     best_metric = metric
                     best_user = user
                     best_cqi = cqi
@@ -305,13 +297,12 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
 
 
 class FDProportionalFairAllocator(FDPerRBGAllocator):
-    """При равной PF-метрике отдавать RBG пользователю с меньшим числом PRB в TTI."""
+    """Частотно-селективный per-RBG аллокатор Proportional Fair (M6b)."""
 
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD-PF per-RBG selection"
     _log_tag: str = "FDxProportionalFair"
-    _balance_prbs_on_tie = True
     __slots__ = ()
 
     def _score_candidate(
@@ -404,7 +395,7 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
         ue_index = state.get_rr_rbg_offset()
         last_served_idx = -1
         remaining_buffer = {
-            user["UE_ID"]: user.get("bs_buffer_size", 0) * 8
+            user["UE_ID"]: GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0))
             for user in ues_with_pdcch
         }
         sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
@@ -476,7 +467,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
         if not ues_with_pdcch:
             return AllocationResult(allocation, capacity_bits)
 
-        remaining_buffer = {u['UE_ID']: u.get('bs_buffer_size', 0) * 8 for u in ues_with_pdcch}
+        remaining_buffer = {u['UE_ID']: GLOBALS.bytes_to_bits(u.get('bs_buffer_size', 0)) for u in ues_with_pdcch}
 
         gbr_groups = {}
         non_gbr_groups = {}
@@ -493,11 +484,13 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                 hol_delay = buffer_status.hol_delay
                 group = hol_delay // self.grouping_parameter
 
-                group_ue_qci = (ue_id, buffer_status.qci)
-                target_group = (gbr_groups if views.stats.is_gbr(buffer_status.qci)
-                                else non_gbr_groups)
-                target_group.setdefault(group, []).append(group_ue_qci)
-                hol_delays[group_ue_qci] = hol_delay
+                flow = (ue_id, buffer_status.qci, buffer_status.lcid)
+                is_gbr = views.stats.is_gbr(
+                    buffer_status.qci, ue_id=ue_id, lcid=buffer_status.lcid
+                )
+                target_group = gbr_groups if is_gbr else non_gbr_groups
+                target_group.setdefault(group, []).append(flow)
+                hol_delays[flow] = hol_delay
 
         for rbg_idx in range(_total_rbgs(views.grid)):
             if all(buf <= 0 for buf in remaining_buffer.values()):
@@ -506,7 +499,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
             rb_indices = views.grid.rbg_indices(rbg_idx)
             rbg_width = len(rb_indices)
             best_metric = -1.0
-            best_flow_user = (None, 0)
+            best_flow_user = (None, 0, None)
             best_user_cqi = 0
 
             if gbr_groups:
@@ -520,10 +513,10 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
             else:
                 break
 
-            for ue_id, qci in selected_group:
+            for ue_id, qci, lcid in selected_group:
 
-                if views.stats.is_gbr(qci):
-                    gbr_value = views.stats.gbr_of(qci)
+                if selected_group_map is gbr_groups:
+                    gbr_value = views.stats.gbr_of(qci, ue_id=ue_id, lcid=lcid)
                     avg_tput = views.stats.qci_throughput(ue_id, qci)
                     denom = 1.0 if avg_tput <= 0 else avg_tput
                     gbr_weight = gbr_value / denom
@@ -560,7 +553,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                     denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                     cqa_metric = r_j_k / denom
 
-                hol_delay = hol_delays.get((ue_id, qci))
+                hol_delay = hol_delays[(ue_id, qci, lcid)]
                 if hol_delay == 0:
                     hol_delay = 1
 
@@ -568,10 +561,10 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
 
                 if metric > best_metric:
                     best_metric = metric
-                    best_flow_user = (ue_id, qci)
+                    best_flow_user = (ue_id, qci, lcid)
                     best_user_cqi = cqi
 
-            best_ue_id, qci = best_flow_user
+            best_ue_id, qci, _ = best_flow_user
             if best_ue_id is None:
                 continue
 
@@ -630,20 +623,20 @@ class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                 flow_qci = buffer_status.qci
                 hol_delay = buffer_status.hol_delay
 
-                flow = (ue_id, flow_qci)
+                flow = (ue_id, flow_qci, buffer_status.lcid)
                 flows_for_schedule.append(flow)
 
                 hol_delays[flow] = hol_delay
                 remaining_flow_buffer[flow] = GLOBALS.bytes_to_bits(buffer_status.buffer_size)
 
-        flow_budget_bits = {f: 0 for f in flows_for_schedule}
+        flow_budget_bits = {(uid, qci): 0 for uid, qci, _ in flows_for_schedule}
 
         for rbg_idx in range(_total_rbgs(views.grid)):
 
             rb_indices = views.grid.rbg_indices(rbg_idx)
             rbg_width = len(rb_indices)
             best_metric = -1.0
-            best_flow_user = (None, 0)
+            best_flow_user = (None, 0, None)
             best_rbg_bits = 0
 
             flows_for_schedule = [
@@ -654,7 +647,7 @@ class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
             if not flows_for_schedule:
                 break
 
-            for ue_id, qci in flows_for_schedule:
+            for ue_id, qci, lcid in flows_for_schedule:
                 cqi = _resolve_rbg_cqi(
                     views.cqi.get_sb(ue_id), rbg_idx, views.cqi.get_wb(ue_id)
                 )
@@ -667,19 +660,19 @@ class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                 denom = 1.0 if avg_tput <= 0 else avg_tput / 1000.0
                 pf_metric = r_j_k / (denom ** 0.6)
 
-                if views.stats.is_gbr(qci):
+                if views.stats.is_gbr(qci, ue_id=ue_id, lcid=lcid):
                     pdb = views.stats.delay_budget_of(qci)
-                    hol_delay = hol_delays.get((ue_id, qci))
+                    hol_delay = hol_delays[(ue_id, qci, lcid)]
                     metric = _sigmoid_delay_function(hol_delay, pdb) * pf_metric
                 else:
                     metric = pf_metric
 
                 if metric > best_metric:
                     best_metric = metric
-                    best_flow_user = (ue_id, qci)
+                    best_flow_user = (ue_id, qci, lcid)
                     best_rbg_bits = r_j_k
 
-            best_ue_id, qci = best_flow_user
+            best_ue_id, qci, _ = best_flow_user
             if best_ue_id is None:
                 continue
 
@@ -688,7 +681,7 @@ class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                 continue
 
             allocation[best_ue_id].extend(rb_indices)
-            flow_budget_bits[best_flow_user] += best_rbg_bits
+            flow_budget_bits[best_ue_id, qci] += best_rbg_bits
             capacity_bits[best_ue_id] = (
                 capacity_bits.get(best_ue_id, 0) + best_rbg_bits
             )
@@ -719,70 +712,55 @@ class FDRoundRobinAllocator(_ResultAllocateMixin, RRCyclicAllocator):
         state: StateView,
     ) -> AllocationResult:
         """Выделять каждому UE в циклическом порядке лучший свободный RBG по SB CQI."""
-        allocation = {ue["UE_ID"]: [] for ue in [*eligible_ues, *ues_with_pdcch]}
+        eligible_index = {u["UE_ID"]: i for i, u in enumerate(eligible_ues)}
+        allocation = {uid: [] for uid in eligible_index}
         capacity_bits: Dict[int, int] = {}
         num_ues = len(ues_with_pdcch)
-        if num_ues == 0:
-            return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
+        if not num_ues:
+            return AllocationResult(allocation, capacity_bits)
 
-        remaining_buffer = {ue["UE_ID"]: ue.get("bs_buffer_size", 0) * 8 for ue in ues_with_pdcch}
-        sb_by_ue = {u["UE_ID"]: views.cqi.get_sb(u["UE_ID"]) for u in ues_with_pdcch}
-        wb_by_ue = {u["UE_ID"]: views.cqi.get_wb(u["UE_ID"]) for u in ues_with_pdcch}
-        available_rbgs = set(range(_total_rbgs(views.grid)))
-        ue_index = state.get_rr_rbg_offset()
-
-        while available_rbgs:
-            made_progress = False
-            for _ in range(num_ues):
-                if not available_rbgs:
-                    break
-                ue = ues_with_pdcch[ue_index % num_ues]
-                ue_id = ue["UE_ID"]
-                ue_index += 1
-                if remaining_buffer[ue_id] <= 0:
-                    continue
-
-                best_rbg = max(
-                    available_rbgs,
-                    key=lambda idx, s=sb_by_ue[ue_id], w=wb_by_ue[ue_id]: (
-                        _resolve_rbg_cqi(s, idx, w),
-                        -idx,
-                    ),
-                )
-                best_cqi = _resolve_rbg_cqi(sb_by_ue[ue_id], best_rbg, wb_by_ue[ue_id])
-                if best_cqi <= 0:
-                    remaining_buffer[ue_id] = 0
-                    continue
-                bits_per_rb = views.amc.bits_per_rb(best_cqi)
-                if bits_per_rb <= 0:
-                    remaining_buffer[ue_id] = 0
-                    continue
-
-                available_rbgs.discard(best_rbg)
-                if views.grid.allocate_rbg(tti, best_rbg, ue_id):
-                    rb_indices = views.grid.rbg_indices(best_rbg)
-                    allocation[ue_id].extend(rb_indices)
-                    rbg_cap = len(rb_indices) * bits_per_rb
-                    remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - rbg_cap)
-                    capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + rbg_cap
-                made_progress = True
-            if not made_progress:
-                break
-
-        _finalize_rr_state(
-            ues_with_pdcch,
-            eligible_ues,
-            allocation,
-            ue_index,
-            views.prioritized_count,
-            state,
+        remaining_buffer = {
+            u["UE_ID"]: GLOBALS.bytes_to_bits(u.get("bs_buffer_size", 0))
+            for u in ues_with_pdcch
+        }
+        sb_by_ue = {uid: views.cqi.get_sb(uid) for uid in remaining_buffer}
+        wb_by_ue = {uid: views.cqi.get_wb(uid) for uid in remaining_buffer}
+        free = set(views.grid.snapshot_free(tti))
+        available_rbgs = {
+            i for i in range(_total_rbgs(views.grid))
+            if free.issuperset(views.grid.rbg_indices(i))
+        }
+        # При прямом вызове порядок UE ещё не скорректирован ранкером.
+        ue_index = min(
+            range(num_ues), key=lambda i: state.get_ue_last_served(ues_with_pdcch[i]["UE_ID"])
         )
-        if num_ues == len(eligible_ues) and all(allocation.values()):
-            # При полном обходе оба смещения указывают на одного следующего UE.
-            next_uid = ues_with_pdcch[state.get_rr_rbg_offset()]["UE_ID"]
-            state.set_rr_ue_offset(
-                next(i for i, u in enumerate(eligible_ues) if u["UE_ID"] == next_uid)
-            )
+        while available_rbgs and any(remaining_buffer.values()):
+            ue_id = ues_with_pdcch[ue_index]["UE_ID"]
+            if remaining_buffer[ue_id] > 0:
+                sb, wb = sb_by_ue[ue_id], wb_by_ue[ue_id]
+                best_rbg = max(
+                    available_rbgs, key=lambda i: (_resolve_rbg_cqi(sb, i, wb), -i)
+                )
+                cqi = _resolve_rbg_cqi(sb, best_rbg, wb)
+                rate = views.amc.bits_per_rb(cqi) if cqi else 0
+                if rate <= 0:
+                    remaining_buffer[ue_id] = 0
+                else:
+                    available_rbgs.remove(best_rbg)
+                    if not views.grid.allocate_rbg(tti, best_rbg, ue_id):
+                        continue
+                    indices = views.grid.rbg_indices(best_rbg)
+                    allocation[ue_id].extend(indices)
+                    bits = len(indices) * rate
+                    remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - bits)
+                    capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + bits
+            ue_index = (ue_index + 1) % num_ues
+
+        # Записать историю начиная с UE, который дольше всех ждёт следующего хода.
+        order = ues_with_pdcch[ue_index:] + ues_with_pdcch[:ue_index]
+        _finalize_rr_state(order, eligible_ues, allocation, 0, views.prioritized_count, state)
+        if all(allocation.values()):
+            state.set_rr_ue_offset(eligible_index[order[0]["UE_ID"]])
         if views.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
             total_rb = sum(len(rbs) for rbs in allocation.values())

@@ -250,7 +250,7 @@ class DefaultPrefilter:
             bits_per_rb = amc.bits_per_rb(wb_cqi)
             if bits_per_rb <= 0:
                 continue
-            buffer_bits = user.get('bs_buffer_size', 0) * 8
+            buffer_bits = GLOBALS.bytes_to_bits(user.get('bs_buffer_size', 0))
             rb_needed = min(math.ceil(buffer_bits / bits_per_rb), total_rb)
 
             selected_ues.append(user)
@@ -428,18 +428,22 @@ class LegacyReadOnlyStateView:
 
     __slots__ = ("_scheduler",)
 
-    def __init__(self, scheduler: "SchedulerInterface"):
+    def __init__(self, scheduler: "SchedulerInterface | SchedulerState"):
         self._scheduler = scheduler
 
+    @property
+    def _state(self) -> SchedulerState:
+        return getattr(self._scheduler, "state", self._scheduler)
+
     def get_rr_ue_offset(self) -> int:
-        return getattr(self._scheduler, "state", self._scheduler).rr_ue_offset
+        return self._state.rr_ue_offset
 
     def get_rr_rbg_offset(self) -> int:
-        return getattr(self._scheduler, "state", self._scheduler).rr_rbg_offset
+        return self._state.rr_rbg_offset
 
     def get_ue_last_served(self, ue_id: int) -> int:
         """Прочитать монотонный индекс последнего обслуживания UE."""
-        return self._scheduler.state.ue_last_served.get(ue_id, -1)
+        return self._state.ue_last_served.get(ue_id, -1)
 
 
 class LegacyStateView(LegacyReadOnlyStateView):
@@ -461,8 +465,8 @@ class LegacyStateView(LegacyReadOnlyStateView):
         """Зафиксировать факт обслуживания UE в state планировщика."""
         if not hasattr(self._scheduler, "rr_ue_offset"):
             raise AttributeError("Scheduler does not own RR state")
-        self._scheduler.state.rr_seq += 1
-        self._scheduler.state.ue_last_served[ue_id] = self._scheduler.state.rr_seq
+        self._state.rr_seq += 1
+        self._state.ue_last_served[ue_id] = self._state.rr_seq
 
 
 class _ReadOnlyGridView(LegacyGridView):

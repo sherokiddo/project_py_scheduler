@@ -13,7 +13,6 @@ from BS_MODULE import BaseStation
 from .contracts import (
     AllocationResult,
     CustomSchedulingPolicy,
-    LegacyAllocationAdapter,
     LegacyAmcView,
     LegacyBuffersView,
     LegacyCqiView,
@@ -191,6 +190,9 @@ class SchedulerInterface:
             raise ValueError("This allocator requires a multiplexing policy")
         if multiplexing is not None and not callable(getattr(multiplexing, "multiplex", None)):
             raise TypeError("Invalid multiplexing policy")
+        # StatsManager и SimulationManager подписывают старые алгоритмы именем класса.
+        if type(self) is SchedulerInterface and algorithm_name:
+            self.algorithm = algorithm_name
         self._multiplexing = multiplexing
         self._custom_policy = custom_policy
         # До PDCCH custom использует общий порядок по WB CQI.
@@ -346,7 +348,10 @@ class SchedulerInterface:
 
         # ЭТАП 3: Priority calculation
         if self._ranker is not None:
-            self._active_views = self._make_views(tti, windowed_ues)
+            view_users = eligible_ues if self._custom_policy is not None else windowed_ues
+            self._active_views = self._make_views(tti, view_users)
+            if view_users is not windowed_ues:
+                self._active_views = replace(self._active_views, prioritized_count=len(windowed_ues))
         try:
             return self._schedule_window(tti, users, eligible_ues, windowed_ues, t_sch_start)
         finally:
@@ -1168,9 +1173,11 @@ class SchedulerInterface:
         if self._allocator is not None or self._custom_policy is not None:
             views = self._active_views or self._make_views(tti, eligible_ues or ues_with_pdcch)
             eligible = dict.fromkeys(u["UE_ID"] for u in eligible_ues)
-            granted = {u["UE_ID"] for u in ues_with_pdcch if u["UE_ID"] in eligible}
+            ues_with_pdcch = [u for u in ues_with_pdcch if u["UE_ID"] in eligible]
+            granted = {u["UE_ID"] for u in ues_with_pdcch}
             grid = _AllocationGridView(self.lte_grid, tti, granted)
             proposal = self._custom_policy is not None
+            pending = None
             if proposal:
                 def candidates(users):
                     return [{k: u[k] for k in ("UE_ID", "priority", "bs_buffer_size") if k in u}
@@ -1181,18 +1188,30 @@ class SchedulerInterface:
                     views, self._ro_state_view,
                 )
             else:
+                if self._has_rr_state:
+                    pending = replace(self.state, ue_last_served=self.state.ue_last_served.copy())
                 raw = self._allocator.allocate_result(
                     tti, ues_with_pdcch, eligible_ues,
-                    replace(views, grid=grid), self._rw_state_view,
+                    replace(views, grid=grid),
+                    LegacyStateView(pending) if pending is not None else self._rw_state_view,
                 )
-                if isinstance(raw, (AllocationResult, dict)):
-                    raw = LegacyAllocationAdapter.normalize(raw)
+            reserved_count = len(grid.acquired)
             result = _validate_allocation(
                 raw, eligible, grid, views, proposal=proposal, has_mux=self._multiplexing is not None,
+                subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
             )
             if proposal and not grid.commit(result.ue_prbs):
                 logging.getLogger(__name__).warning("TTI %s failed to commit proposal", tti)
                 result = AllocationResult({uid: [] for uid in eligible})
+            if pending is not None and grid.acquired:
+                # После частичного отказа смещения рассчитаны для другой очереди.
+                if len(grid.acquired) == reserved_count:
+                    self.rr_ue_offset = pending.rr_ue_offset
+                    self.rr_rbg_offset = pending.rr_rbg_offset
+                served = pending.ue_last_served
+                for uid in sorted(grid.acquired.keys() & served.keys(), key=served.get):
+                    if served[uid] > self.state.rr_seq:
+                        self._rw_state_view.record_ue_served(uid)
             self._last_allocation_result = result
             self._last_ue_capacity_bits = result.ue_capacity_bits or {}
             return result.ue_prbs
@@ -1668,8 +1687,8 @@ class BestCQIScheduler(SchedulerInterface):
         verbose: Отладочный вывод для планировщика (default: False)
     """
 
-    algorithm = "BestCQI"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "BestCQI"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
         """Сохранить имя параметра для старых вызовов по ключу eligible_ues."""
@@ -1682,8 +1701,8 @@ class RoundRobinScheduler(SchedulerInterface):
     Использует счетчик для справедливой ротации UE между TTI.
     """
 
-    algorithm = "RoundRobin"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "RoundRobin"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
 
 class ProportionalFairScheduler(SchedulerInterface):
@@ -1698,8 +1717,8 @@ class ProportionalFairScheduler(SchedulerInterface):
     UE с хорошим CQI тоже получают бонус (efficiency).
     """
 
-    algorithm = "ProportionalFair"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "ProportionalFair"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
         """Сохранить имя параметра для старых вызовов по ключу eligible_ues."""
@@ -1709,8 +1728,8 @@ class ProportionalFairScheduler(SchedulerInterface):
 class FDxBestCQIScheduler(SchedulerInterface):
     """Приоритет по WB CQI, выбор UE на каждом RBG по SB с возвратом к WB."""
 
-    algorithm = "FD_BCQI"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "FD_BCQI"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
     def _calculate_priorities(self, eligible_ues: List[Dict], tti: int) -> List[Dict]:
         return super()._calculate_priorities(eligible_ues, tti)
@@ -1719,22 +1738,22 @@ class FDxBestCQIScheduler(SchedulerInterface):
 class FDxFairGreedyScheduler(SchedulerInterface):
     """Раундовый FD-планировщик с ротацией при равном CQI."""
 
-    algorithm = "FD_FGS"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "FD_FGS"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
 
 class FDxProportionalFairScheduler(SchedulerInterface):
     """PF с пересчётом метрики для каждого RBG."""
 
-    algorithm = "FD_PF"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "FD_PF"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
 
 class BasicQosAwareScheduler(SchedulerInterface):
     """Группировка по HOL с приоритетом GBR, метрика Coita или PF."""
 
-    algorithm = "BasicQosAware"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "BasicQosAware"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
     def __init__(self, lte_grid, bs, grouping_parameter=50, metric_mode="coita", **kwargs):
         super().__init__(lte_grid, bs, **kwargs)
@@ -1765,8 +1784,8 @@ class BasicQosAwareScheduler(SchedulerInterface):
 class QosAwareScheduler(SchedulerInterface):
     """QoS с отдельным бюджетом каждого потока UE/QCI."""
 
-    algorithm = "QosAware"
-    _default_pair = SCHEDULER_REGISTRY[algorithm]
+    _registry_key = "QosAware"
+    _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
     @property
     def allocation_flow(self):
@@ -1811,7 +1830,7 @@ class QosAwareScheduler(SchedulerInterface):
 
 # ENVIRONMENT и старые клиенты используют конкретный класс для подписи графика.
 _SCHEDULER_CLASSES = {
-    cls.algorithm: cls for cls in (
+    cls._registry_key: cls for cls in (
         BestCQIScheduler, ProportionalFairScheduler, RoundRobinScheduler,
         FDxBestCQIScheduler, FDxFairGreedyScheduler, FDxProportionalFairScheduler,
         BasicQosAwareScheduler, QosAwareScheduler,
