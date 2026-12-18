@@ -1093,6 +1093,8 @@ class SchedulerInterface:
 
     def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
         """Хук обработки полного отказа PDCCH для всех UE в TTI."""
+        if self._allocator is not None:
+            self._allocator.on_pdcch_blocked_all(eligible_count, self._rw_state_view)
 
     def _complete_empty_dl_tti(self, users: List[Dict], *, preserve_pdcch_blocked: bool = False) -> Dict:
         """Завершить TTI без назначений и учесть нулевую передачу.
