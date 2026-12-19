@@ -514,6 +514,8 @@ class AllocationResult:
     ue_prbs: Dict[int, List[int]]
     ue_capacity_bits: Optional[Dict[int, int]] = None
     flow_budget_bits: Optional[Dict[Tuple[int, int], int]] = None
+    # Формирует оркестратор после проверки бюджетов, до подтверждения выдач.
+    ue_grants: Dict[int, List[SchedulingGrant]] = field(default_factory=dict, init=False)
 
 
 class LegacyAllocationAdapter:

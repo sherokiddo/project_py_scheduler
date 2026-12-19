@@ -1,13 +1,17 @@
 """Проверка фактических выдач и предложений до резервирования ресурсов."""
 
 import logging
+from dataclasses import replace
 from numbers import Integral
+
+import GLOBALS
 
 from .contracts import (
     AllocationProposal,
     AllocationResult,
     LegacyAllocationAdapter,
     LegacyGridView,
+    SchedulingGrant,
     _resolve_rbg_cqi,
     _total_rbgs,
     _wb_bits_per_rb,
@@ -94,7 +98,45 @@ def _capacity_bits(uid, indices, grid, views, subband):
     return total
 
 
-def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux, subband=True):
+def _validated_grants(policy, uid, tb_size, statuses, flows, views):
+    """Проверить всю выдачу UE до извлечения первого пакета."""
+    channels = {bs.lcid: bs.qci for bs in statuses if bs.ue_id == uid and bs.buffer_size > 0}
+    budgets = {key: bits for key, bits in (flows or {}).items() if key[0] == uid}
+    try:
+        grants = policy.multiplex(views.tti, uid, tb_size, statuses, budgets.copy(), views)
+    except Exception:
+        logging.getLogger(__name__).exception("TTI %s UE %s multiplexing failed", views.tti, uid)
+        return []
+    if not isinstance(grants, list) or not grants:
+        return []
+    if None in channels and len(grants) != 1:
+        return []
+    checked = []
+    for grant in grants:
+        if (
+            not isinstance(grant, SchedulingGrant)
+            or not _is_index(grant.ue_id)
+            or grant.ue_id != uid
+            or (grant.lcid is not None and not _is_index(grant.lcid))
+            or grant.lcid not in channels
+            or not _is_index(grant.num_bytes)
+        ):
+            return []
+        size = int(grant.num_bytes)
+        if not 0 < size <= tb_size:
+            return []
+        tb_size -= size
+        if flows is not None:
+            key = (uid, channels[grant.lcid])
+            left = int(budgets.get(key, 0)) - GLOBALS.bytes_to_bits(size)
+            if left < 0:
+                return []
+            budgets[key] = left
+        checked.append(replace(grant, num_bytes=size))
+    return checked
+
+
+def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, subband=True):
     """Для пары сверить результат с выдачами, для плана — со свободными RBG."""
 
     def reject(reason):
@@ -117,7 +159,7 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux, subba
     flows = raw.flow_budget_bits
     if caps is not None and not isinstance(caps, dict):
         return reject("invalid capacity map")
-    if flows is not None and (not has_mux or not isinstance(flows, dict)):
+    if flows is not None and (multiplexing is None or not isinstance(flows, dict)):
         return reject("flow budgets require a multiplexing policy")
 
     invalid = set()
@@ -160,29 +202,42 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, has_mux, subba
         if proposal and not any(b.qci == qci for b in views.buffers.get_status(uid)):
             return reject("unknown QCI")
         totals[uid] = totals.get(uid, 0) + bits
-    if subband and caps is None:
+    if (subband or multiplexing is not None) and caps is None:
         caps = {}
         raw.ue_capacity_bits = caps
-    for uid in raw.ue_prbs.keys() | totals.keys():
+    prepared = {}
+    if totals.keys() - raw.ue_prbs.keys():
+        return reject("flow without UE allocation")
+    for uid, indices in raw.ue_prbs.items():
         if uid in invalid:
             continue
-        indices = raw.ue_prbs.get(uid)
         if not indices:
             if totals.get(uid, 0):
                 invalid.add(uid)
             continue
-        if caps is None and not flows:
+        if caps is None:
             continue
         physical = _capacity_bits(uid, indices, grid, views, subband)
-        limit = caps.setdefault(uid, physical) if caps is not None else physical
+        limit = caps.setdefault(uid, physical)
         if not 0 < limit <= physical or totals.get(uid, 0) > limit:
             invalid.add(uid)
+            continue
+        if multiplexing is not None:
+            grants = _validated_grants(
+                multiplexing, uid, GLOBALS.bits_to_bytes(limit),
+                views.buffers.get_status(uid), flows, views,
+            )
+            if not grants:
+                invalid.add(uid)
+                continue
+            prepared[uid] = grants
     if proposal:
         if invalid or not taken:
             return reject("empty or inconsistent proposal")
-        return AllocationResult(
+        raw = AllocationResult(
             {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, caps, flows
         )
+    raw.ue_grants = prepared
     if invalid:
         logging.getLogger(__name__).warning("TTI %s rejected UE %s", views.tti, invalid)
         for uid in invalid:

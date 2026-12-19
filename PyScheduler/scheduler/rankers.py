@@ -260,5 +260,6 @@ class QosAwareRanker:
 class FDRoundRobinRanker(RoundRobinRanker):
     """Стратегия ранжирования FD Round Robin с осведомлённостью WB+SB (M8d)."""
 
+    fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
     __slots__ = ()

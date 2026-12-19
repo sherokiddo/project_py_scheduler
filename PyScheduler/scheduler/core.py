@@ -35,6 +35,7 @@ from .registry import SCHEDULER_REGISTRY
 from .validation import (
     _AllocationGridView,
     _validate_allocation,
+    _validated_grants,
 )
 
 
@@ -326,8 +327,10 @@ class SchedulerInterface:
         3, 6 реализуются в конкретных планировщиках
         """
         t_sch_start = time.perf_counter()
-        self._last_tti = tti
         users = [dict(user) for user in users]
+        if len({user["UE_ID"] for user in users}) != len(users):
+            raise ValueError("Duplicate UE_ID in schedule()")
+        self._last_tti = tti
 
         # ЭТАП 0: Preparation and CQI Map Check
         if tti % self.wb_cqi_upd_interval == 0:
@@ -377,21 +380,23 @@ class SchedulerInterface:
         t_sort_end = time.perf_counter()
         priority_sort_time_us = (t_sort_end - t_sort_start) * 1_000_000
 
-        self._last_priority_list_size = len(priority_list)
-
-        if priority_list:
-            self._last_avg_priority_value = sum(u.get('priority', 0) for u in priority_list) / len(priority_list)
-        else:
+        if not priority_list:
             return self._empty_result()
 
         # Этап 4.5: предфильтрация по стратегии аллокатора
         priority_list_filtered = self._apply_pdsch_estimation(priority_list, tti)
-        self._last_priority_list = priority_list_filtered
-        self._last_priority_list_full = priority_list
 
         # ЭТАП 5: PDCCH allocation
         ues_with_pdcch = self._allocate_pdcch(priority_list_filtered)
-        self._last_pdcch_blocked_count = len(priority_list_filtered) - len(ues_with_pdcch)
+        attempted = len(ues_with_pdcch) + self._last_pdcch_blocked_count
+        if attempted < len(priority_list_filtered):
+            # Не учитывать резервных кандидатов после заполнения квоты.
+            priority_list = priority_list[:attempted]
+            priority_list_filtered = priority_list_filtered[:attempted]
+        self._last_priority_list = priority_list_filtered
+        self._last_priority_list_full = priority_list
+        self._last_priority_list_size = len(priority_list)
+        self._last_avg_priority_value = sum(u.get('priority', 0) for u in priority_list) / len(priority_list)
         if not ues_with_pdcch:
             self._on_pdcch_blocked_all(len(windowed_ues))
             return self._empty_result(preserve_pdcch_blocked=True)
@@ -684,7 +689,7 @@ class SchedulerInterface:
                            key=lambda u: u['priority'],
                            reverse=True)
 
-        if self.max_dl_ue_tti:
+        if self.max_dl_ue_tti and not getattr(self._ranker, "fill_pdcch_quota", False):
             priority_list = sorted_ues[:self.max_dl_ue_tti]
         else:
             priority_list = sorted_ues
@@ -739,8 +744,11 @@ class SchedulerInterface:
         self.pdcch_manager.reset_tti()
 
         ues_with_pdcch = []
-
+        attempted = 0
         for user in priority_list:
+            if self.max_dl_ue_tti and len(ues_with_pdcch) == self.max_dl_ue_tti:
+                break
+            attempted += 1
             ue_id = user['UE_ID']
             cqi = self._get_wb_cqi(ue_id)
             if not _is_valid_cqi(cqi):
@@ -755,14 +763,14 @@ class SchedulerInterface:
             else:
                 user['allocated_cce'] = 0
 
-        # verbose
+        self._last_pdcch_blocked_count = attempted - len(ues_with_pdcch)
         if self.verbose:
-            blocked_count = len(priority_list) - len(ues_with_pdcch)
-            print(f"[SCHEDULER] PDCCH allocation: {len(priority_list)} requested -> {len(ues_with_pdcch)} allocated")
+            blocked_count = self._last_pdcch_blocked_count
+            print(f"[SCHEDULER] PDCCH allocation: {attempted} requested -> {len(ues_with_pdcch)} allocated")
 
             if blocked_count > 0:
                 allocated_ids = {u['UE_ID'] for u in ues_with_pdcch}
-                blocked_ue_ids = [u['UE_ID'] for u in priority_list if u['UE_ID'] not in allocated_ids]
+                blocked_ue_ids = [u['UE_ID'] for u in priority_list[:attempted] if u['UE_ID'] not in allocated_ids]
                 print(f"[SCHEDULER] PDCCH blocked: {blocked_count} UE (no CCE available) - UE IDs: {blocked_ue_ids}")
 
         return ues_with_pdcch
@@ -795,9 +803,9 @@ class SchedulerInterface:
             result = self._last_allocation_result
             flows = result.flow_budget_bits if result is not None else None
             views = self._active_views or self._make_views(self._last_tti, [])
-            return self._multiplexing.multiplex(
-                views.tti, buffer_status_list[0].ue_id, tb_size, buffer_status_list,
-                flows or {}, views,
+            return _validated_grants(
+                self._multiplexing, buffer_status_list[0].ue_id, tb_size,
+                buffer_status_list, flows, views,
             )
 
         # Simple buffer mode
@@ -913,10 +921,13 @@ class SchedulerInterface:
 
                 continue
 
-            buffer_status_list = buffer_manager.get_buffer_status(ueid)
-
-            # На вход мультиплексора передаётся доступное число целых байтов.
-            grants = self._logical_channel_multiplexing(max_bytes, buffer_status_list)
+            if self._multiplexing is not None:
+                # Стратегия уже отработала до фиксации PRB и состояния ротации.
+                grants = self._last_allocation_result.ue_grants[ueid]
+            else:
+                grants = self._logical_channel_multiplexing(
+                    max_bytes, buffer_manager.get_buffer_status(ueid)
+                )
 
             try:
                 packets, total_bytes = buffer_manager.get_packets(grants)
@@ -1197,7 +1208,7 @@ class SchedulerInterface:
                 )
             reserved_count = len(grid.acquired)
             result = _validate_allocation(
-                raw, eligible, grid, views, proposal=proposal, has_mux=self._multiplexing is not None,
+                raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
                 subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
             )
             if proposal and not grid.commit(result.ue_prbs):
