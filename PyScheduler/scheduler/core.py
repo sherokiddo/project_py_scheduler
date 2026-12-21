@@ -34,6 +34,7 @@ from .rankers import BestCQIRanker
 from .registry import SCHEDULER_REGISTRY
 from .validation import (
     _AllocationGridView,
+    _RollbackError,
     _validate_allocation,
     _validated_grants,
 )
@@ -408,14 +409,13 @@ class SchedulerInterface:
 
         # ЭТАП 6: PDSCH allocation
         self._last_ue_capacity_bits = {}
-        allocation = {}
+        self._last_allocation_result = None
         try:
             allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
-        finally:
-            for user in ues_with_pdcch:
-                if not allocation.get(user['UE_ID']):
-                    self.pdcch_manager.release_cce(user['UE_ID'])
-                    user['allocated_cce'] = 0
+        except _RollbackError as exc:
+            self._release_unused_cce(ues_with_pdcch, exc.acquired)
+            raise
+        self._release_unused_cce(ues_with_pdcch, allocation)
 
         # ЭТАП 7: Buffer processing
         self._process_buffers(tti, users, allocation)
@@ -436,6 +436,12 @@ class SchedulerInterface:
 
         # ЭТАП 8: Result formation
         return self._build_result(allocation, users, eligible_ues, tti)
+
+    def _release_unused_cce(self, ues_with_pdcch, allocation):
+        for user in ues_with_pdcch:
+            if not allocation.get(user['UE_ID']):
+                self.pdcch_manager.release_cce(user['UE_ID'])
+                user['allocated_cce'] = 0
 
     def get_stats(self) -> Dict:
         """
@@ -1224,7 +1230,9 @@ class SchedulerInterface:
                 raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
                 subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
             )
-            if proposal and not grid.commit(result.ue_prbs):
+            if not proposal:
+                grid.rollback(uid for uid in grid.acquired if not result.ue_prbs.get(uid))
+            elif not grid.commit(result.ue_prbs):
                 logging.getLogger(__name__).warning("TTI %s failed to commit proposal", tti)
                 result = AllocationResult({uid: [] for uid in eligible})
             if pending is not None and grid.acquired:
@@ -1816,8 +1824,8 @@ class QosAwareScheduler(SchedulerInterface):
         """Совместимое представление единственного бюджета этапа 6."""
         result = self._last_allocation_result
         if result is None or result.flow_budget_bits is None:
-            self.allocation_flow = {}
-        return self._last_allocation_result.flow_budget_bits
+            return {}
+        return result.flow_budget_bits
 
     @allocation_flow.setter
     def allocation_flow(self, value):

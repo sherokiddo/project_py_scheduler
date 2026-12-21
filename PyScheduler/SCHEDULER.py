@@ -184,10 +184,7 @@ from scheduler.core import (
     SchedulerInterface,
 )
 from scheduler.core import _is_valid_cqi as _is_valid_cqi
-from scheduler.policies import (
-    ProposalOnlyMockPolicy,
-    QosMultiplexingPolicy,
-)
+from scheduler.policies import QosMultiplexingPolicy
 from scheduler.rankers import (
     BasicQosAwareRanker,
     BestCQIRanker,
@@ -248,7 +245,6 @@ __all__ = [
     "PassThroughPrefilter",
     "ProportionalFairRanker",
     "ProportionalFairScheduler",
-    "ProposalOnlyMockPolicy",
     "QCI",
     "QosAwareAllocator",
     "QosAwareRanker",

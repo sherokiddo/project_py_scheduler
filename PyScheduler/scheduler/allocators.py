@@ -734,30 +734,40 @@ class FDRoundRobinAllocator(_ResultAllocateMixin, RRCyclicAllocator):
         ue_index = min(
             range(num_ues), key=lambda i: state.get_ue_last_served(ues_with_pdcch[i]["UE_ID"])
         )
+        declined = {}
+        next_index = ue_index
         while available_rbgs and any(remaining_buffer.values()):
             ue_id = ues_with_pdcch[ue_index]["UE_ID"]
-            if remaining_buffer[ue_id] > 0:
-                sb, wb = sb_by_ue[ue_id], wb_by_ue[ue_id]
-                best_rbg = max(
-                    available_rbgs, key=lambda i: (_resolve_rbg_cqi(sb, i, wb), -i)
-                )
-                cqi = _resolve_rbg_cqi(sb, best_rbg, wb)
-                rate = views.amc.bits_per_rb(cqi) if cqi else 0
-                if rate <= 0:
-                    remaining_buffer[ue_id] = 0
-                else:
-                    available_rbgs.remove(best_rbg)
-                    if not views.grid.allocate_rbg(tti, best_rbg, ue_id):
-                        continue
-                    indices = views.grid.rbg_indices(best_rbg)
-                    allocation[ue_id].extend(indices)
-                    bits = len(indices) * rate
-                    remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - bits)
-                    capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + bits
             ue_index = (ue_index + 1) % num_ues
+            if remaining_buffer[ue_id] <= 0:
+                continue
+            candidates = available_rbgs
+            if ue_id in declined:
+                candidates = available_rbgs - declined[ue_id]
+            if not candidates:
+                remaining_buffer[ue_id] = 0
+                continue
+            sb, wb = sb_by_ue[ue_id], wb_by_ue[ue_id]
+            best_rbg = max(candidates, key=lambda i: (_resolve_rbg_cqi(sb, i, wb), -i))
+            cqi = _resolve_rbg_cqi(sb, best_rbg, wb)
+            rate = views.amc.bits_per_rb(cqi) if cqi else 0
+            if rate <= 0:
+                remaining_buffer[ue_id] = 0
+                continue
+            if not views.grid.allocate_rbg(tti, best_rbg, ue_id):
+                # Отказ для одного UE не исключает выдачу той же группы другому.
+                declined.setdefault(ue_id, set()).add(best_rbg)
+                continue
+            available_rbgs.remove(best_rbg)
+            next_index = ue_index
+            indices = views.grid.rbg_indices(best_rbg)
+            allocation[ue_id].extend(indices)
+            bits = len(indices) * rate
+            remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - bits)
+            capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + bits
 
-        # Записать историю начиная с UE, который дольше всех ждёт следующего хода.
-        order = ues_with_pdcch[ue_index:] + ues_with_pdcch[:ue_index]
+        # Записать историю начиная с UE после последней успешной выдачи.
+        order = ues_with_pdcch[next_index:] + ues_with_pdcch[:next_index]
         _finalize_rr_state(order, eligible_ues, allocation, 0, views.prioritized_count, state)
         if all(allocation.values()):
             state.set_rr_ue_offset(eligible_index[order[0]["UE_ID"]])

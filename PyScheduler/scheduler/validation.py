@@ -24,6 +24,12 @@ def _is_index(value):
     return isinstance(value, Integral) and not isinstance(value, bool) and value >= 0
 
 
+class _RollbackError(RuntimeError):
+    def __init__(self, tti, acquired):
+        self.acquired = acquired
+        super().__init__(f"TTI {tti} incomplete rollback, reserved PRBs: {acquired}")
+
+
 class _AllocationGridView(LegacyGridView):
     """Учитывать только успешные выдачи этого вызова, не трогать чужие RBG."""
 
@@ -63,29 +69,44 @@ class _AllocationGridView(LegacyGridView):
 
     def release_user(self, uid):
         """Освободить все выданные UE RBG; при частичном сбое завершить очистку."""
-        blocks = self.acquired.pop(uid, None)
+        blocks = self.acquired.get(uid)
         if not blocks:
             return True
-        failed = []
         for i in sorted({rb // self.rbg_size() for rb in blocks}):
-            if self._grid.RELEASE_RBG(self.tti, i):
-                self.free.update(self.rbg_indices(i))
-            else:
-                failed.append(i)
-        if failed:
+            try:
+                released = self._grid.RELEASE_RBG(self.tti, i)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "TTI %s UE %s failed to release RBG %s", self.tti, uid, i
+                )
+                continue
+            if released:
+                group = self.rbg_indices(i)
+                blocks.difference_update(group)
+                self.free.update(group)
+        if blocks:
             logging.getLogger(__name__).error(
-                "TTI %s UE %s failed to release RBGs %s", self.tti, uid, failed
+                "TTI %s UE %s still holds PRBs %s", self.tti, uid, blocks
             )
             return False
+        del self.acquired[uid]
         return True
+
+    def rollback(self, owners):
+        """Повторить только неудачные освобождения после обхода всех UE."""
+        pending = tuple(owners)
+        for _ in range(2):
+            pending = [uid for uid in pending if not self.release_user(uid)]
+            if not pending:
+                return
+        raise _RollbackError(self.tti, self.acquired)
 
     def commit(self, plan):
         """Применять проверенный план последовательно. При отказе снять свои выдачи."""
         for uid, indices in plan.items():
             for i in dict.fromkeys(rb // self.rbg_size() for rb in indices):
                 if not self.allocate_rbg(self.tti, i, uid):
-                    for owner in list(self.acquired):
-                        self.release_user(owner)
+                    self.rollback(self.acquired)
                     return False
         return True
 
@@ -142,86 +163,106 @@ def _validated_grants(policy, uid, tb_size, statuses, flows, views):
     return checked
 
 
-def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, subband=True):
-    """Для пары сверить результат с выдачами, для плана — со свободными RBG."""
+class _InvalidAllocationError(ValueError):
+    """Некорректная структура выдачи, требующая отклонения всего результата."""
 
-    def reject(reason):
-        logging.getLogger(__name__).warning("TTI %s rejected allocation: %s", views.tti, reason)
-        for owner in list(grid.acquired):
-            grid.release_user(owner)
-        return AllocationResult({uid: [] for uid in eligible})
 
-    if proposal:
-        if not isinstance(raw, AllocationProposal):
-            return reject("invalid proposal")
-    else:
-        try:
-            raw = LegacyAllocationAdapter.normalize(raw)
-        except TypeError as exc:
-            return reject(str(exc))
-    if not isinstance(raw.ue_prbs, dict):
-        return reject("invalid allocation structure")
-    caps = {} if proposal else raw.ue_capacity_bits
-    flows = raw.flow_budget_bits
-    if caps is not None and not isinstance(caps, dict):
-        return reject("invalid capacity map")
-    if flows is not None and (multiplexing is None or not isinstance(flows, dict)):
-        return reject("flow budgets require a multiplexing policy")
+def _check_owners(mapping, eligible):
+    if not isinstance(mapping, dict):
+        raise _InvalidAllocationError("invalid allocation structure")
+    if any(not _is_index(uid) or uid not in eligible for uid in mapping):
+        raise _InvalidAllocationError("unknown UE")
 
-    invalid = set()
+
+def _checked_blocks(uid, indices, grid):
+    if indices and uid not in grid.granted:
+        return None
+    if any(not _is_index(rb) or rb >= grid.rb_per_slot for rb in indices):
+        return None
+    blocks = set(indices)
+    return blocks if len(blocks) == len(indices) else None
+
+
+def _validate_proposal(raw, eligible, grid):
+    """Принять только целые, свободные и непересекающиеся RBG."""
+    if not isinstance(raw, AllocationProposal):
+        raise _InvalidAllocationError("invalid proposal")
+    _check_owners(raw.ue_prbs, eligible)
     taken = set()
     for uid, indices in raw.ue_prbs.items():
-        if not _is_index(uid) or uid not in eligible:
-            return reject("unknown UE")
-        if not isinstance(indices, tuple if proposal else list) or any(
-            not _is_index(rb) or rb >= grid.rb_per_slot for rb in indices
-        ):
+        blocks = _checked_blocks(uid, indices, grid) if isinstance(indices, tuple) else None
+        if blocks is None:
+            raise _InvalidAllocationError("invalid proposal PRBs")
+        if not blocks <= grid.free or blocks & taken:
+            raise _InvalidAllocationError("occupied or overlapping PRBs")
+        groups = {rb // grid.rbg_size() for rb in blocks}
+        if any(not blocks.issuperset(grid.rbg_indices(i)) for i in groups):
+            raise _InvalidAllocationError("incomplete RBG")
+        taken.update(blocks)
+    if not taken:
+        raise _InvalidAllocationError("empty proposal")
+    return AllocationResult(
+        {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, {}, raw.flow_budget_bits
+    )
+
+
+def _validate_pair(raw, eligible, grid, invalid):
+    """Сверить PRB каждого UE с его фактическими выдачами, включая пропущенные UE."""
+    try:
+        raw = LegacyAllocationAdapter.normalize(raw)
+    except TypeError as exc:
+        raise _InvalidAllocationError(str(exc)) from exc
+    _check_owners(raw.ue_prbs, eligible)
+    allocation = {}
+    for uid in eligible:
+        indices = raw.ue_prbs.get(uid, [])
+        blocks = _checked_blocks(uid, indices, grid) if isinstance(indices, list) else None
+        if blocks != grid.acquired.get(uid, set()):
             invalid.add(uid)
-            continue
-        blocks = set(indices)
-        if len(blocks) != len(indices) or (blocks and uid not in grid.granted):
-            invalid.add(uid)
-        if proposal:
-            if not blocks <= grid.free or blocks & taken:
-                return reject("occupied or overlapping PRBs")
-            groups = {rb // grid.rbg_size() for rb in blocks}
-            if any(not blocks.issuperset(grid.rbg_indices(i)) for i in groups):
-                return reject("incomplete RBG")
-            taken.update(blocks)
-        elif blocks != grid.acquired.get(uid, set()):
-            invalid.add(uid)
-    invalid.update(grid.acquired.keys() - raw.ue_prbs.keys())
-    if views.max_dl_ue_tti and len(grid.granted) > views.max_dl_ue_tti:
-        return reject("UE quota exceeded")
-    for uid, bits in (caps or {}).items():
-        if not _is_index(uid) or uid not in eligible:
-            return reject("invalid capacity owner")
-        if not _is_index(bits) or bool(bits) != bool(raw.ue_prbs.get(uid)):
-            invalid.add(uid)
+            allocation[uid] = []
+        else:
+            allocation[uid] = indices.copy()
+    caps = raw.ue_capacity_bits
+    if caps is not None:
+        _check_owners(caps, eligible)
+        caps = caps.copy()
+    return AllocationResult(allocation, caps, raw.flow_budget_bits)
+
+
+def _flow_totals(raw, grid, views, multiplexing):
+    flows = raw.flow_budget_bits
+    if multiplexing is None or not isinstance(flows, dict):
+        raise _InvalidAllocationError("flow budgets require a multiplexing policy")
     totals = {}
-    for key, bits in (flows or {}).items():
+    for key, bits in flows.items():
         if not isinstance(key, tuple) or len(key) != 2 or not all(_is_index(k) for k in key):
-            return reject("invalid flow key")
+            raise _InvalidAllocationError("invalid flow key")
         uid, qci = key
         if uid not in grid.granted or not _is_index(bits):
-            return reject("invalid flow owner or budget")
-        if proposal and not any(b.qci == qci for b in views.buffers.get_status(uid)):
-            return reject("unknown QCI")
-        totals[uid] = totals.get(uid, 0) + bits
-    if (subband or multiplexing is not None) and caps is None:
-        caps = {}
-        raw.ue_capacity_bits = caps
-    prepared = {}
-    if totals.keys() - raw.ue_prbs.keys():
-        return reject("flow without UE allocation")
-    for uid, indices in raw.ue_prbs.items():
+            raise _InvalidAllocationError("invalid flow owner or budget")
+        if uid not in raw.ue_prbs:
+            raise _InvalidAllocationError("flow without UE allocation")
+        if not any(b.qci == qci for b in views.buffers.get_status(uid)):
+            raise _InvalidAllocationError("unknown QCI")
+        totals[uid] = totals.get(uid, 0) + int(bits)
+    return totals
+
+
+def _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid):
+    caps = result.ue_capacity_bits
+    if caps is None:
+        if not subband and multiplexing is None:
+            return
+        caps = result.ue_capacity_bits = {}
+    for uid, bits in caps.items():
+        if not _is_index(bits) or bool(bits) != bool(result.ue_prbs[uid]):
+            invalid.add(uid)
+    for uid, indices in result.ue_prbs.items():
         if uid in invalid:
             continue
         if not indices:
             if totals.get(uid, 0):
                 invalid.add(uid)
-            continue
-        if caps is None:
             continue
         physical = _capacity_bits(uid, indices, grid, views, subband)
         limit = caps.setdefault(uid, physical)
@@ -231,26 +272,40 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, 
         if multiplexing is not None:
             grants = _validated_grants(
                 multiplexing, uid, GLOBALS.bits_to_bytes(limit),
-                views.buffers.get_status(uid), flows, views,
+                views.buffers.get_status(uid), result.flow_budget_bits, views,
             )
-            if not grants:
+            if grants:
+                result.ue_grants[uid] = grants
+            else:
                 invalid.add(uid)
-                continue
-            prepared[uid] = grants
-    if proposal:
-        if invalid or not taken:
-            return reject("empty or inconsistent proposal")
-        raw = AllocationResult(
-            {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, caps, flows
-        )
-    raw.ue_grants = prepared
+
+
+def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, subband=True):
+    """Вернуть проверенную копию, не изменяя исходный результат и сетку."""
+    invalid = set()
+    try:
+        if views.max_dl_ue_tti and len(grid.granted) > views.max_dl_ue_tti:
+            raise _InvalidAllocationError("UE quota exceeded")
+        if proposal:
+            result = _validate_proposal(raw, eligible, grid)
+        else:
+            result = _validate_pair(raw, eligible, grid, invalid)
+        totals = _flow_totals(raw, grid, views, multiplexing) if result.flow_budget_bits is not None else {}
+        _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid)
+        if proposal and invalid:
+            raise _InvalidAllocationError("inconsistent proposal")
+    except _InvalidAllocationError as exc:
+        logging.getLogger(__name__).warning("TTI %s rejected allocation: %s", views.tti, exc)
+        return AllocationResult({uid: [] for uid in eligible})
+
     if invalid:
         logging.getLogger(__name__).warning("TTI %s rejected UE %s", views.tti, invalid)
         for uid in invalid:
-            grid.release_user(uid)
-            raw.ue_prbs[uid] = []
-            if caps is not None:
-                caps.pop(uid, None)
-        if flows is not None:
-            raw.flow_budget_bits = {k: v for k, v in flows.items() if k[0] not in invalid}
-    return raw
+            result.ue_prbs[uid] = []
+            if result.ue_capacity_bits is not None:
+                result.ue_capacity_bits.pop(uid, None)
+    if result.flow_budget_bits is not None:
+        result.flow_budget_bits = {
+            k: v for k, v in result.flow_budget_bits.items() if k[0] not in invalid
+        }
+    return result

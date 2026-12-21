@@ -1,13 +1,9 @@
-"""Политики мультиплексирования и формирования планов выдачи."""
+"""Политики мультиплексирования."""
 
 import GLOBALS
 from TRAFFIC_MODEL import QCI
 
-from .contracts import (
-    AllocationProposal,
-    SchedulingGrant,
-    _total_rbgs,
-)
+from .contracts import SchedulingGrant
 
 
 class QosMultiplexingPolicy:
@@ -31,15 +27,3 @@ class QosMultiplexingPolicy:
             if tb_size <= 0:
                 break
         return grants
-
-
-class ProposalOnlyMockPolicy:
-    """Демонстрация proposal-only. Предложить по одному свободному RBG на UE."""
-
-    def propose(self, tti, eligible_ues, ues_with_pdcch, views, state):
-        free = set(views.grid.snapshot_free(tti))
-        groups = (tuple(views.grid.rbg_indices(i)) for i in range(_total_rbgs(views.grid)))
-        available = (group for group in groups if free.issuperset(group))
-        return AllocationProposal(
-            {ue["UE_ID"]: group for ue, group in zip(ues_with_pdcch, available, strict=False)}
-        )
