@@ -69,6 +69,8 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Callable
+from pathlib import Path
+import csv
 
 from ISimulationRunner import ISimulationRunner
 
@@ -384,8 +386,14 @@ class SimulationAPI(ISimulationAPI):
         
         file_prefix = runner.run(spec)
 
+        # Пути отражают реальное наличие файлов: детальный CSV появляется
+        # только при уровне FULL, при stats.enabled=False файлов нет вовсе.
         csv_path = f"{file_prefix}.csv"
         detailed_csv_path = f"{file_prefix}_detailed.csv"
+
+        csv_path = csv_path if Path(csv_path).exists() else None
+        detailed_csv_path = detailed_csv_path if Path(detailed_csv_path).exists() else None
+
         metrics = _parse_stats_files(csv_path)
 
         return SimulationResult(
@@ -482,24 +490,25 @@ class SimulationAPI(ISimulationAPI):
 # 5. ПАРСИНГ ФАЙЛОВ (ВРЕМЕННЫЙ)
 # ==============================================================================
 
-def _parse_stats_files(csv_path: str) -> Dict[str, float]:
+def _parse_stats_files(csv_path: Optional[str]) -> Dict[str, float]:
     """
     Парсинг основного CSV, сгенерированного StatsManager.
 
     Формат: разделитель ';', числа с запятой (locale='ru').
     Метрики усредняются по всем TTI.
+    При отсутствии файла возвращаются нулевые значения.
     """
-    import csv
-    from pathlib import Path
-    
+
     result = {
         "jain_fairness": None,
         "avg_throughput_kbps": 0.0,
         "avg_se": 0.0,
         "avg_prb_utilization_pct": 0.0,
     }
-    
-    # Парсим основной CSV
+
+    if csv_path is None:
+        return result
+
     csv_file = Path(csv_path)
     if not csv_file.exists():
         return result
