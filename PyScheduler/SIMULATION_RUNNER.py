@@ -1,14 +1,44 @@
 """
-SIMULATION_RUNNER.py — сборщик сценария (Composition Root).
-
-Сценарии v1 (явная граница пресетов):
-    simple — одна модель трафика на UE, буфер по флагу.
-    qos    — Layered-буфер + предустановленный набор bearer'ов.
+#------------------------------------------------------------------------------
+# Модуль: SIMULATION_RUNNER - сборщик сценария (Composition Root)
+#------------------------------------------------------------------------------
+# Описание:
+# Принимает SimulationSpec, создаёт объекты ядра (BS, UE, Grid, Scheduler,
+# Stats), настраивает модели (Traffic, Mobility), передаёт в SimulationManager
+# и запускает симуляцию. Возвращает file_prefix для API.
+#
+# Версия: 1.1.0
+# Дата последнего изменения: 2026-12-20
+# Версия Python Kernel: 3.12.9
+# Автор: Кудрявцев Александр
+#
+# Зависимости:
+# - BS_MODULE.py (базовая станция)
+# - UE_MODULE.py (пользователи)
+# - RES_GRID.py (ресурсная сетка)
+# - SCHEDULER.py (планировщик)
+# - MOBILITY_MODEL.py (модели мобильности)
+# - CHANNEL_MODEL.py (модели канала)
+# - TRAFFIC_MODEL.py (модели трафика)
+# - SIMULATION_MANAGER.py (оркестратор TTI-цикла)
+# - GLOBALS.py (глобальное состояние)
+#
+# Изменения v1.0.0:
+# - Первоначальная версия. Composition Root для сборки сценария.
+# - Методы _build_* для создания объектов ядра.
+# - _setup_traffic для настройки трафика (simple/qos).
+# - Сброс глобального состояния перед каждым прогоном.
+#
+# Изменения v1.1.0 (круг 2):
+# - Трёхуровневая логика _setup_traffic: кастомные профили > пресет > одна модель.
+# - Добавлены методы _build_custom_profiles и _collect_model_params.
+# - Интерфейс ISimulationRunner перенесён из отдельного файла в этот модуль.
+#------------------------------------------------------------------------------
 """
+
 import numpy as np
 from typing import Callable, Dict, List, Optional
 
-from ISimulationRunner import ISimulationRunner
 from SIMULATION_MANAGER import (
     SimulationManager, StatisticsConfig, LevelsConfig, MetricLevel, StatsManager,
 )
@@ -20,6 +50,48 @@ from MOBILITY_MODEL import MapBorders, MobilityInterface
 from CHANNEL_MODEL import ChannelInterface, ChannelModel
 from TRAFFIC_MODEL import TrafficModelFactory
 import GLOBALS
+
+from abc import ABC, abstractmethod
+from typing import Any
+
+
+class ISimulationRunner(ABC):
+    """Контракт сборщика сценария."""
+
+    @abstractmethod
+    def run(self, spec: Any) -> str:
+        """Собирает сценарий, запускает SM, возвращает file_prefix."""
+        ...
+
+    @abstractmethod
+    def list_scenarios(self) -> List[str]:
+        """Доступные сценарии симуляции."""
+        ...
+
+    @abstractmethod
+    def list_algorithms(self) -> List[str]:
+        """Доступные алгоритмы планировщика."""
+        ...
+
+    @abstractmethod
+    def list_channel_models(self) -> List[str]:
+        """Доступные модели канала."""
+        ...
+
+    @abstractmethod
+    def list_traffic_models(self) -> List[str]:
+        """Доступные модели трафика."""
+        ...
+
+    @abstractmethod
+    def list_mobility_models(self) -> List[str]:
+        """Доступные модели мобильности."""
+        ...
+
+    @abstractmethod
+    def get_qos_preset(self) -> List[Dict]:
+        """Структура bearer-пресета для сценария qos."""
+        ...
 
 
 class SimulationRunner(ISimulationRunner):

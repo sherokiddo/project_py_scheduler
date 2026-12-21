@@ -70,7 +70,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Callable
 
-from ISimulationRunner import ISimulationRunner
+from SIMULATION_RUNNER import ISimulationRunner
 
 # ==============================================================================
 # 1. КОНФИГИ (ВХОД)
