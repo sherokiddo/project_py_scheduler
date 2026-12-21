@@ -95,9 +95,32 @@ class StatsConfig:
 
 @dataclass(slots=True)
 class TrafficConfig:
-    """Конфигурация трафика (v1)."""
+    """
+    Конфигурация трафика.
+    По умолчанию работает с Poisson (packet_rate).
+    Для остальных моделей нужны дополнительные параметры (круг 1, снятие ограничения).
+    """
     model_type: str = "Poisson"
     packet_rate: float = 5000.0
+    # OnOff
+    duration_on: Optional[float] = None
+    duration_off: Optional[float] = None
+    # Periodic
+    packet_interval: Optional[float] = None
+    packet_size: Optional[int] = None
+    # ConstBitrate
+    bitrate: Optional[str] = None
+
+    def __post_init__(self):
+        if self.model_type == "OnOff":
+            if self.duration_on is None or self.duration_off is None:
+                raise ValueError("Для модели OnOff нужны duration_on и duration_off")
+        if self.model_type == "Periodic":
+            if self.packet_interval is None or self.packet_size is None:
+                raise ValueError("Для модели Periodic нужны packet_interval и packet_size")
+        if self.model_type == "ConstBitrate":
+            if self.bitrate is None or self.packet_size is None:
+                raise ValueError("Для модели ConstBitrate нужны bitrate и packet_size")
 
 
 @dataclass(slots=True)
