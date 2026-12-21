@@ -68,7 +68,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Tuple
 from pathlib import Path
 import csv
 
@@ -202,11 +202,12 @@ class BearerProfile:
 class UEProfile:
     """
     Профиль одного UE с набором потоков (круг 2).
-    Неизменяемый по тем же причинам что и BearerProfile.
-    Ограничения из ядра: максимум 8 DRB, QCI уникальны в пределах UE.
+
+    Неизменяемый: проходит через несколько слоёв, мутация недопустима.
+    Ограничения ядра: максимум 8 DRB, QCI уникальны в пределах UE.
     """
     ue_id: int
-    bearers: tuple  # Tuple[BearerProfile, ...]
+    bearers: Tuple[BearerProfile, ...]
 
     def __post_init__(self):
         if self.ue_id <= 0:
@@ -214,7 +215,14 @@ class UEProfile:
         if len(self.bearers) == 0:
             raise ValueError("UE должен иметь хотя бы один поток")
         if len(self.bearers) > 8:
-            raise ValueError(f"UE не может иметь больше 8 потоков (лимит LTE), получено {len(self.bearers)}")
+            raise ValueError(
+                f"UE не может иметь больше 8 потоков (лимит LTE), получено {len(self.bearers)}"
+            )
+        for b in self.bearers:
+            if not isinstance(b, BearerProfile):
+                raise TypeError(
+                    f"bearers должен содержать BearerProfile, получено {type(b).__name__}"
+                )
         qcis = [b.qci for b in self.bearers]
         if len(set(qcis)) != len(qcis):
             raise ValueError("QCI потоков должны быть уникальны в пределах UE")           
