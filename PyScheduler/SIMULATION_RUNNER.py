@@ -135,7 +135,6 @@ class SimulationRunner(ISimulationRunner):
         sm.set_scheduler(scheduler)
         sm.set_stats_manager(stats)
         sm.set_sim_duration(spec.duration)
-        sm.set_upd_interval(spec.update_interval)
         sm.set_mobility_interval(spec.mobility_interval)
         sm.set_channel_interval(spec.channel_interval)
 
