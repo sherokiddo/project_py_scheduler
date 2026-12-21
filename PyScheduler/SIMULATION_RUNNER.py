@@ -165,15 +165,29 @@ class SimulationRunner(ISimulationRunner):
         return StatsManager(scheduler, stats_cfg)
 
     def _setup_traffic(self, sm, ues, spec) -> None:
-        if spec.scenario == "simple":
-            for ue in ues.GET_ALL_USERS():
-                sm.setup_ue_traffic(
-                    ue_id=ue.UE_ID,
-                    model_type=spec.traffic.model_type,
-                    packet_rate=spec.traffic.packet_rate,
-                )
-        elif spec.scenario == "qos":
+        """
+        Настройка трафика. Три уровня приоритета:
+        1. Кастомные профили (круг 2) — если заданы
+        2. Пресет для qos (круг 1.2)
+        3. Одна модель для simple (круг 1.1)
+        """
+        # Приоритет 1: кастомные профили (круг 2)
+        if spec.traffic_profiles is not None:
+            sm.setup_traffic_profiles(self._build_custom_profiles(spec))
+            return
+
+        # Приоритет 2: пресет для qos (круг 1.2)
+        if spec.scenario == "qos":
             sm.setup_traffic_profiles(self._build_qos_profiles(ues, spec))
+            return
+
+        # Приоритет 3: одна модель для simple (круг 1.1)
+        for ue in ues.GET_ALL_USERS():
+            sm.setup_ue_traffic(
+                ue_id=ue.UE_ID,
+                model_type=spec.traffic.model_type,
+                **self._collect_model_params(spec.traffic),
+            )
 
     def _build_qos_profiles(self, ues, spec) -> List[Dict]:
         """
@@ -191,6 +205,44 @@ class SimulationRunner(ISimulationRunner):
                 })
             profiles.append({"ue_id": ue.UE_ID, "bearers": bearers})
         return profiles
+    
+    def _build_custom_profiles(self, spec) -> List[Dict]:
+        """
+        Конвертирует DTO-профили (круг 2) в формат для
+        setup_traffic_profiles. Собирает только заданные параметры модели.
+        """
+        profiles = []
+        for profile in spec.traffic_profiles:
+            bearers = []
+            for b in profile.bearers:
+                bearer_dict = {
+                    "model_type": b.model_type,
+                    "qci": b.qci,
+                }
+                bearer_dict.update(self._collect_model_params(b))
+                bearers.append(bearer_dict)
+            profiles.append({"ue_id": profile.ue_id, "bearers": bearers})
+        return profiles
+
+    def _collect_model_params(self, obj) -> Dict:
+        """
+        Собирает только заданные (не None) параметры модели трафика.
+        Работает и с TrafficConfig, и с BearerProfile.
+        """
+        params = {}
+        if getattr(obj, "packet_rate", None) is not None:
+            params["packet_rate"] = obj.packet_rate
+        if getattr(obj, "duration_on", None) is not None:
+            params["duration_on"] = obj.duration_on
+        if getattr(obj, "duration_off", None) is not None:
+            params["duration_off"] = obj.duration_off
+        if getattr(obj, "packet_interval", None) is not None:
+            params["packet_interval"] = obj.packet_interval
+        if getattr(obj, "packet_size", None) is not None:
+            params["packet_size"] = obj.packet_size
+        if getattr(obj, "bitrate", None) is not None:
+            params["bitrate"] = obj.bitrate
+        return params
 
     # ==================================================================
     # СПРАВОЧНИКИ ДЛЯ API
