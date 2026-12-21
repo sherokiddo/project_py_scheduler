@@ -23,8 +23,8 @@
 #         v
 #     API парсит CSV -> SimulationResult
 #
-# Версия: 1.1.0
-# Дата последнего изменения: 2026-12-20
+# Версия: 1.1.1
+# Дата последнего изменения: 2026-12-21
 # Версия Python Kernel: 3.12.9
 # Автор: Кудрявцев Александр
 #
@@ -40,7 +40,7 @@
 # 2: Результат (выход)   — SimulationResult
 # 3: ISimulationAPI (ABC)
 # 4: SimulationAPI (реализация)
-# 5: Парсинг файлов      — реальный парсинг CSV StatsManager
+# 5: Парсинг файлов      — парсинг CSV StatsManager
 #
 # Изменения v1.0.0:
 # - Первоначальная версия. Архитектура v2.
@@ -63,6 +63,16 @@
 # - TrafficConfig расширен параметрами моделей (OnOff, Periodic, ConstBitrate).
 # - Снято ограничение "только Poisson" — каждая модель несёт свои параметры.
 # - Реализован парсинг CSV StatsManager (locale='ru', разделитель ';').
+#
+# Изменения v1.1.1:
+# - Требования к параметрам моделей трафика вынесены в _TRAFFIC_MODEL_PARAMS:
+#   единственный источник для TrafficConfig и BearerProfile.
+# - Добавлена валидация BSConfig, SchedulerConfig, StatsConfig.
+# - validate() проверяет model_type трафика и mobility_model по реестрам раннера.
+# - ue_id профилей проверяется на диапазон [1, ues.count].
+# - UEProfile.bearers типизирован, элементы проверяются, список приводится к tuple.
+# - Пути в SimulationResult отражают реальное наличие файлов.
+# - Парсинг CSV: общий сбор колонок, аннотация возврата учитывает None.
 #------------------------------------------------------------------------------
 """
 
@@ -78,6 +88,51 @@ from ISimulationRunner import ISimulationRunner
 # 1. КОНФИГИ (ВХОД)
 # ==============================================================================
 
+# Единственный источник требований к параметрам моделей трафика.
+# Используется и TrafficConfig, и BearerProfile — чтобы при добавлении
+# модели не пришлось править валидацию в двух местах.
+_TRAFFIC_MODEL_PARAMS: Dict[str, Tuple[str, ...]] = {
+    "Poisson": ("packet_rate",),
+    "OnOff": ("duration_on", "duration_off", "packet_rate"),
+    "Periodic": ("packet_interval", "packet_size"),
+    "ConstBitrate": ("bitrate", "packet_size"),
+}
+
+_METRIC_LEVELS: Tuple[str, ...] = ("none", "basic", "advanced", "full")
+
+
+def _validate_traffic_model(model_type: str, source: Any) -> None:
+    """
+    Проверить, что модель трафика известна конфигурации и все её
+    обязательные параметры заданы.
+
+    Args:
+        model_type: Название модели трафика.
+        source: Объект с полями параметров (TrafficConfig или BearerProfile).
+
+    Raises:
+        ValueError: Модель не поддерживается, параметр отсутствует
+            или packet_rate неположительный.
+    """
+    required = _TRAFFIC_MODEL_PARAMS.get(model_type)
+    if required is None:
+        supported = ", ".join(sorted(_TRAFFIC_MODEL_PARAMS))
+        raise ValueError(
+            f"Модель '{model_type}' не поддерживается конфигурацией трафика. "
+            f"Доступные: {supported}"
+        )
+
+    missing = [name for name in required if getattr(source, name, None) is None]
+    if missing:
+        raise ValueError(
+            f"Для модели {model_type} обязательны параметры: {', '.join(missing)}"
+        )
+
+    rate = getattr(source, "packet_rate", None)
+    if rate is not None and rate <= 0:
+        raise ValueError(f"packet_rate должен быть > 0, получено {rate}")
+
+
 @dataclass(slots=True)
 class BSConfig:
     """Конфигурация базовой станции."""
@@ -89,6 +144,14 @@ class BSConfig:
     ch_model_type: str = "UMa"
     use_simple_buffer: bool = True
     enable_tdl: bool = False
+
+    def __post_init__(self):
+        if self.height <= 0:
+            raise ValueError(f"Высота БС должна быть > 0, получено {self.height}")
+        if self.frequency_GHz <= 0:
+            raise ValueError(f"Частота должна быть > 0, получено {self.frequency_GHz}")
+        if self.bandwidth <= 0:
+            raise ValueError(f"Полоса должна быть > 0, получено {self.bandwidth}")
 
 
 @dataclass(slots=True)
@@ -106,7 +169,9 @@ class UEConfig:
             raise ValueError(f"Количество UE должно быть > 0, получено {self.count}")
         valid_classes = {"random", "pedestrian", "cyclist", "car"}
         if self.ue_class not in valid_classes:
-            raise ValueError(f"Неизвестный ue_class '{self.ue_class}'. Допустимые: {sorted(valid_classes)}")
+            raise ValueError(
+                f"Неизвестный ue_class '{self.ue_class}'. Допустимые: {sorted(valid_classes)}"
+            )
         if self.x_min >= self.x_max:
             raise ValueError(f"x_min должен быть < x_max, получено {self.x_min} >= {self.x_max}")
         if self.y_min >= self.y_max:
@@ -123,24 +188,50 @@ class SchedulerConfig:
     window_size: int = 100
     enable_window: bool = True
 
+    def __post_init__(self):
+        if self.pcfich not in (1, 2, 3):
+            raise ValueError(f"pcfich должен быть 1, 2 или 3, получено {self.pcfich}")
+        if self.window_size <= 0:
+            raise ValueError(f"window_size должен быть > 0, получено {self.window_size}")
+        if self.max_dl_ue_tti is not None and self.max_dl_ue_tti <= 0:
+            raise ValueError(
+                f"max_dl_ue_tti должен быть > 0, получено {self.max_dl_ue_tti}"
+            )
+
 
 @dataclass(slots=True)
 class StatsConfig:
+    """Конфигурация сбора статистики."""
     enabled: bool = True
     collect_interval: int = 1
     scheduler_level: str = "basic"
     amc_level: str = "basic"
     pdcch_level: str = "none"
-    qos_level: str = "none" 
+    qos_level: str = "none"
     file_prefix: str = "sim_stats"
+
+    def __post_init__(self):
+        if self.collect_interval <= 0:
+            raise ValueError(
+                f"collect_interval должен быть > 0, получено {self.collect_interval}"
+            )
+        for name in ("scheduler_level", "amc_level", "pdcch_level", "qos_level"):
+            value = getattr(self, name)
+            if value not in _METRIC_LEVELS:
+                raise ValueError(
+                    f"{name}='{value}' недопустим. Допустимые: {', '.join(_METRIC_LEVELS)}"
+                )
+        if not self.file_prefix:
+            raise ValueError("file_prefix не может быть пустым")
 
 
 @dataclass(slots=True)
 class TrafficConfig:
     """
-    Конфигурация трафика.
-    По умолчанию работает с Poisson (packet_rate).
-    Для остальных моделей нужны дополнительные параметры (круг 1, снятие ограничения).
+    Глобальная конфигурация трафика.
+
+    Используется в сценарии simple (одна модель на всех UE) и как основа
+    пресета qos. Для остальных моделей нужны свои параметры.
     """
     model_type: str = "Poisson"
     packet_rate: float = 5000.0
@@ -154,21 +245,14 @@ class TrafficConfig:
     bitrate: Optional[str] = None
 
     def __post_init__(self):
-        if self.model_type == "OnOff":
-            if self.duration_on is None or self.duration_off is None:
-                raise ValueError("Для модели OnOff нужны duration_on и duration_off")
-        if self.model_type == "Periodic":
-            if self.packet_interval is None or self.packet_size is None:
-                raise ValueError("Для модели Periodic нужны packet_interval и packet_size")
-        if self.model_type == "ConstBitrate":
-            if self.bitrate is None or self.packet_size is None:
-                raise ValueError("Для модели ConstBitrate нужны bitrate и packet_size")
+        _validate_traffic_model(self.model_type, self)
 
 
 @dataclass(frozen=True)
 class BearerProfile:
     """
     Профиль одного потока трафика (круг 2).
+
     Неизменяемый: проходит через несколько слоёв
     (API -> Runner -> SM -> PacketManager), мутация недопустима.
     """
@@ -184,18 +268,7 @@ class BearerProfile:
     def __post_init__(self):
         if not 1 <= self.qci <= 9:
             raise ValueError(f"QCI должен быть от 1 до 9, получено {self.qci}")
-        if self.model_type == "Poisson":
-            if self.packet_rate is None or self.packet_rate <= 0:
-                raise ValueError("Для Poisson packet_rate должен быть > 0")
-        if self.model_type == "OnOff":
-            if self.duration_on is None or self.duration_off is None:
-                raise ValueError("Для OnOff нужны duration_on и duration_off")
-        if self.model_type == "Periodic":
-            if self.packet_interval is None or self.packet_size is None:
-                raise ValueError("Для Periodic нужны packet_interval и packet_size")
-        if self.model_type == "ConstBitrate":
-            if self.bitrate is None or self.packet_size is None:
-                raise ValueError("Для ConstBitrate нужны bitrate и packet_size")
+        _validate_traffic_model(self.model_type, self)
 
 
 @dataclass(frozen=True)
@@ -212,20 +285,27 @@ class UEProfile:
     def __post_init__(self):
         if self.ue_id <= 0:
             raise ValueError(f"ue_id должен быть > 0, получено {self.ue_id}")
+
+        # Список снаружи сделал бы frozen-профиль мутабельным изнутри.
+        if isinstance(self.bearers, list):
+            object.__setattr__(self, "bearers", tuple(self.bearers))
+
         if len(self.bearers) == 0:
             raise ValueError("UE должен иметь хотя бы один поток")
         if len(self.bearers) > 8:
             raise ValueError(
                 f"UE не может иметь больше 8 потоков (лимит LTE), получено {len(self.bearers)}"
             )
+
         for b in self.bearers:
             if not isinstance(b, BearerProfile):
                 raise TypeError(
                     f"bearers должен содержать BearerProfile, получено {type(b).__name__}"
                 )
+
         qcis = [b.qci for b in self.bearers]
         if len(set(qcis)) != len(qcis):
-            raise ValueError("QCI потоков должны быть уникальны в пределах UE")           
+            raise ValueError("QCI потоков должны быть уникальны в пределах UE")
 
 
 @dataclass(slots=True)
@@ -237,7 +317,7 @@ class SimulationSpec:
     channel_interval: int = 1
     seed: Optional[int] = None
     verbose: bool = False
-    
+
     scenario: str = "simple"
     mobility_model: str = "RandomWaypoint"
 
@@ -246,30 +326,53 @@ class SimulationSpec:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     stats: StatsConfig = field(default_factory=StatsConfig)
     traffic: TrafficConfig = field(default_factory=TrafficConfig)
-    traffic_profiles: Optional[List[UEProfile]] = None  # круг 2: кастомные профили
+    traffic_profiles: Optional[List[UEProfile]] = None
 
     def __post_init__(self):
         if self.duration <= 0:
             raise ValueError(f"Длительность симуляции должна быть > 0, получено {self.duration}")
         if self.update_interval <= 0:
-            raise ValueError(f"Интервал обновления должен быть > 0, получено {self.update_interval}")
+            raise ValueError(
+                f"Интервал обновления должен быть > 0, получено {self.update_interval}"
+            )
         if self.mobility_interval <= 0:
-            raise ValueError(f"Интервал мобильности должен быть > 0, получено {self.mobility_interval}")
+            raise ValueError(
+                f"Интервал мобильности должен быть > 0, получено {self.mobility_interval}"
+            )
         if self.channel_interval <= 0:
             raise ValueError(f"Интервал канала должен быть > 0, получено {self.channel_interval}")
         if self.scenario not in {"simple", "qos"}:
             raise ValueError(f"Неизвестный сценарий '{self.scenario}'. Допустимые: simple, qos")
-        if self.traffic_profiles is not None:  # Валидация кастомных профилей (круг 2)
-            if self.scenario != "qos":
-                raise ValueError("traffic_profiles допустимы только при scenario='qos'")
-            if len(self.traffic_profiles) != self.ues.count:
+
+        if self.traffic_profiles is not None:
+            self._validate_traffic_profiles()
+
+    def _validate_traffic_profiles(self) -> None:
+        """
+        Инварианты кастомных профилей: сценарий, количество, идентификаторы.
+
+        Профили задают потоки на конкретных UE, поэтому требуют Layered-буфера
+        (сценарий qos) и полного покрытия всех UE без пропусков и дублей.
+        """
+        if self.scenario != "qos":
+            raise ValueError("traffic_profiles допустимы только при scenario='qos'")
+
+        if len(self.traffic_profiles) != self.ues.count:
+            raise ValueError(
+                f"Количество профилей ({len(self.traffic_profiles)}) "
+                f"не совпадает с ues.count ({self.ues.count})"
+            )
+
+        ue_ids = [p.ue_id for p in self.traffic_profiles]
+        if len(set(ue_ids)) != len(ue_ids):
+            raise ValueError("ue_id в профилях должны быть уникальными")
+
+        for uid in ue_ids:
+            if not 1 <= uid <= self.ues.count:
                 raise ValueError(
-                    f"Количество профилей ({len(self.traffic_profiles)}) "
-                    f"не совпадает с ues.count ({self.ues.count})"
+                    f"ue_id={uid} вне диапазона [1, {self.ues.count}]. "
+                    f"ADD_RANDOM_USERS нумерует UE с 1."
                 )
-            ue_ids = [p.ue_id for p in self.traffic_profiles]
-            if len(set(ue_ids)) != len(ue_ids):
-                raise ValueError("ue_id в профилях должны быть уникальными")
 
 
 # ==============================================================================
@@ -314,7 +417,7 @@ class SimulationResult:
 class ISimulationAPI(ABC):
     """
     Публичный интерфейс API-модуля.
-    CLI (Ника) и FastAPI работают через ISimulationAPI.
+    CLI и FastAPI работают через ISimulationAPI.
     """
 
     @abstractmethod
@@ -374,24 +477,23 @@ class SimulationAPI(ISimulationAPI):
         """
         Args:
             runner_factory: Функция/класс, создающий ISimulationRunner.
-                            В CLI это будет lambda: SimulationRunner().
-                            В тестах это FakeRunner.
+                В CLI это lambda: SimulationRunner(), в тестах — FakeRunner.
         """
         self._runner_factory = runner_factory
 
     def run(self, spec: SimulationSpec) -> SimulationResult:
         """
         Запуск симуляции.
-        1. Получаем раннер через фабрику
-        2. Раннер собирает ядро, запускает SM и возвращает file_prefix
-        3. API читает файлы и собирает результат
+
+        1. Валидация совместимости параметров.
+        2. Раннер собирает ядро, запускает SM, возвращает file_prefix.
+        3. API читает файлы и собирает результат.
         """
         errors = self.validate(spec)
         if errors:
             raise ValueError(f"Ошибка валидации конфига: {errors}")
 
         runner = self._runner_factory()
-        
         file_prefix = runner.run(spec)
 
         # Пути отражают реальное наличие файлов: детальный CSV появляется
@@ -408,31 +510,51 @@ class SimulationAPI(ISimulationAPI):
             duration_tti=spec.duration,
             algorithm=spec.scheduler.algorithm,
             num_ues=spec.ues.count,
-            jain_fairness=metrics.get("jain_fairness"),
-            avg_cell_throughput_kbps=metrics.get("avg_throughput_kbps", 0.0),
-            avg_spectral_efficiency=metrics.get("avg_se", 0.0),
-            avg_prb_utilization_pct=metrics.get("avg_prb_utilization_pct", 0.0),
+            jain_fairness=metrics["jain_fairness"],
+            avg_cell_throughput_kbps=metrics["avg_throughput_kbps"],
+            avg_spectral_efficiency=metrics["avg_se"],
+            avg_prb_utilization_pct=metrics["avg_prb_utilization_pct"],
             csv_path=csv_path,
             detailed_csv_path=detailed_csv_path,
         )
 
     def validate(self, spec: SimulationSpec) -> List[str]:
         """
-        Проверка совместимости параметров (логическая валидация).
+        Проверка совместимости параметров со справочниками ядра.
+
+        Инварианты проверяются в __post_init__ DTO; здесь — только то,
+        что требует знания реестров раннера.
         """
+        runner = self._runner_factory()
         errors: List[str] = []
 
-        if spec.scenario not in self.list_scenarios():
+        if spec.scenario not in runner.list_scenarios():
             errors.append(f"Сценарий '{spec.scenario}' не поддерживается API.")
 
-        if spec.scheduler.algorithm not in self.list_algorithms():
+        if spec.scheduler.algorithm not in runner.list_algorithms():
             errors.append(f"Алгоритм '{spec.scheduler.algorithm}' не найден.")
 
-        if spec.bs.ch_model_type not in self.list_channel_models():
+        if spec.bs.ch_model_type not in runner.list_channel_models():
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
+        if spec.mobility_model not in runner.list_mobility_models():
+            errors.append(f"Модель мобильности '{spec.mobility_model}' не найдена.")
+
+        traffic_models = runner.list_traffic_models()
+        if spec.traffic.model_type not in traffic_models:
+            errors.append(f"Модель трафика '{spec.traffic.model_type}' не найдена.")
+
+        if spec.traffic_profiles is not None:
+            for profile in spec.traffic_profiles:
+                for bearer in profile.bearers:
+                    if bearer.model_type not in traffic_models:
+                        errors.append(
+                            f"UE {profile.ue_id}, QCI {bearer.qci}: "
+                            f"модель трафика '{bearer.model_type}' не найдена."
+                        )
+
         return errors
-    
+
     def get_default_spec(self, scenario: str = "simple") -> SimulationSpec:
         """Эталонный конфиг для справки и CI."""
         if scenario == "simple":
@@ -462,113 +584,90 @@ class SimulationAPI(ISimulationAPI):
 
     def get_qos_preset(self) -> List[Dict[str, Any]]:
         return self._runner_factory().get_qos_preset()
-    
+
     def list_scenarios(self) -> List[str]:
-        """
-        Доступные сценарии симуляции.
-        """
+        """Доступные сценарии симуляции."""
         return self._runner_factory().list_scenarios()
 
     def list_algorithms(self) -> List[str]:
-        """
-        Доступные алгоритмы планировщика.
-        """
+        """Доступные алгоритмы планировщика."""
         return self._runner_factory().list_algorithms()
 
     def list_channel_models(self) -> List[str]:
-        """
-        Доступные модели каналов.
-        """
+        """Доступные модели каналов."""
         return self._runner_factory().list_channel_models()
 
     def list_traffic_models(self) -> List[str]:
-        """
-        Доступные модели трафика.
-        """
+        """Доступные модели трафика."""
         return self._runner_factory().list_traffic_models()
 
     def list_mobility_models(self) -> List[str]:
-        """
-        Доступные модели мобильности.
-        """
+        """Доступные модели мобильности."""
         return self._runner_factory().list_mobility_models()
 
 
 # ==============================================================================
-# 5. ПАРСИНГ ФАЙЛОВ (ВРЕМЕННЫЙ)
+# 5. ПАРСИНГ ФАЙЛОВ
 # ==============================================================================
 
-def _parse_stats_files(csv_path: Optional[str]) -> Dict[str, float]:
+# Соответствие полей SimulationResult колонкам CSV StatsManager.
+_RESULT_COLUMNS: Dict[str, str] = {
+    "jain_fairness": "dl_fairness_jain_index",
+    "avg_throughput_kbps": "dl_throughput_sum_kbps",
+    "avg_se": "dl_spectral_efficiency_bps_hz",
+    "avg_prb_utilization_pct": "dl_prb_utilization_pct",
+}
+
+
+def _collect_column(rows: List[Dict[str, str]], column: str) -> List[float]:
+    """
+    Собрать числовые значения колонки CSV.
+
+    Пустые ячейки и нечисловые значения пропускаются: StatsManager пишет ''
+    для отсутствующих метрик, а локаль 'ru' даёт запятую как разделитель.
+    """
+    values: List[float] = []
+    for row in rows:
+        raw = row.get(column, "")
+        if not raw:
+            continue
+        try:
+            values.append(float(raw.replace(",", ".")))
+        except ValueError:
+            continue
+    return values
+
+
+def _parse_stats_files(csv_path: Optional[str]) -> Dict[str, Optional[float]]:
     """
     Парсинг основного CSV, сгенерированного StatsManager.
 
     Формат: разделитель ';', числа с запятой (locale='ru').
     Метрики усредняются по всем TTI.
-    При отсутствии файла возвращаются нулевые значения.
-    """
 
-    result = {
+    Args:
+        csv_path: Путь к основному CSV или None, если файла нет.
+
+    Returns:
+        Словарь метрик. jain_fairness равен None, если колонка отсутствует
+        или пуста (уровень метрик ниже ADVANCED).
+    """
+    result: Dict[str, Optional[float]] = {
         "jain_fairness": None,
         "avg_throughput_kbps": 0.0,
         "avg_se": 0.0,
         "avg_prb_utilization_pct": 0.0,
     }
 
-    if csv_path is None:
+    if csv_path is None or not Path(csv_path).exists():
         return result
 
-    csv_file = Path(csv_path)
-    if not csv_file.exists():
-        return result
-    
-    jain_values = []
-    throughput_values = []
-    se_values = []
-    prb_values = []
-    
-    with open(csv_file, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f, delimiter=";")
-        for row in reader:
-            # Jain's Fairness Index
-            jain_str = row.get("dl_fairness_jain_index", "")
-            if jain_str:
-                try:
-                    jain_values.append(float(jain_str.replace(",", ".")))
-                except ValueError:
-                    pass
-            
-            # Throughput (kbps)
-            tp_str = row.get("dl_throughput_sum_kbps", "")
-            if tp_str:
-                try:
-                    throughput_values.append(float(tp_str.replace(",", ".")))
-                except ValueError:
-                    pass
-            
-            # Spectral Efficiency (bps/Hz)
-            se_str = row.get("dl_spectral_efficiency_bps_hz", "")
-            if se_str:
-                try:
-                    se_values.append(float(se_str.replace(",", ".")))
-                except ValueError:
-                    pass
-            
-            # PRB Utilization (%)
-            prb_str = row.get("dl_prb_utilization_pct", "")
-            if prb_str:
-                try:
-                    prb_values.append(float(prb_str.replace(",", ".")))
-                except ValueError:
-                    pass
-    
-    # Усредняем
-    if jain_values:
-        result["jain_fairness"] = sum(jain_values) / len(jain_values)
-    if throughput_values:
-        result["avg_throughput_kbps"] = sum(throughput_values) / len(throughput_values)
-    if se_values:
-        result["avg_se"] = sum(se_values) / len(se_values)
-    if prb_values:
-        result["avg_prb_utilization_pct"] = sum(prb_values) / len(prb_values)
-    
+    with open(csv_path, "r", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream, delimiter=";"))
+
+    for key, column in _RESULT_COLUMNS.items():
+        values = _collect_column(rows, column)
+        if values:
+            result[key] = sum(values) / len(values)
+
     return result
