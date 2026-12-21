@@ -40,7 +40,7 @@
 # 2: Результат (выход)   — SimulationResult
 # 3: ISimulationAPI (ABC)
 # 4: SimulationAPI (реализация)
-# 5: Парсинг файлов      — временный, до согласования формата
+# 5: Парсинг файлов      — реальный парсинг CSV StatsManager
 #
 # Изменения v1.0.0:
 # - Первоначальная версия. Архитектура v2.
@@ -62,7 +62,7 @@
 # - Валидация профилей: scenario, count, ue_id, QCI, лимит 8 DRB.
 # - TrafficConfig расширен параметрами моделей (OnOff, Periodic, ConstBitrate).
 # - Снято ограничение "только Poisson" — каждая модель несёт свои параметры.
-# - _parse_stats_files остаётся заглушкой до согласования формата с наставником.
+# - Реализован парсинг CSV StatsManager (locale='ru', разделитель ';').
 #------------------------------------------------------------------------------
 """
 
@@ -486,13 +486,72 @@ def _parse_stats_files(csv_path: str, detailed_csv_path: str) -> Dict[str, float
     """
     Парсинг CSV файлов, сгенерированных StatsManager.
     
-    ВРЕМЕННО: формат файлов еще согласовывается с наставником (StatsManager).
-    Пока возвращаем заглушки (0.0), чтобы не ломать контракт SimulationResult.
+    Формат: разделитель ';', числа с запятой (locale='ru').
+    Усредняем метрики по всем TTI.
     """
-    # TODO: Заменить на реальный парсинг через csv.DictReader
-    return {
-        "jain_fairness": 0.95,
-        "avg_throughput_kbps": 15000.0,
-        "avg_se": 2.5,
-        "avg_prb_utilization_pct": 85.0,
+    import csv
+    from pathlib import Path
+    
+    result = {
+        "jain_fairness": None,
+        "avg_throughput_kbps": 0.0,
+        "avg_se": 0.0,
+        "avg_prb_utilization_pct": 0.0,
     }
+    
+    # Парсим основной CSV
+    csv_file = Path(csv_path)
+    if not csv_file.exists():
+        return result
+    
+    jain_values = []
+    throughput_values = []
+    se_values = []
+    prb_values = []
+    
+    with open(csv_file, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter=";")
+        for row in reader:
+            # Jain's Fairness Index
+            jain_str = row.get("dl_fairness_jain_index", "")
+            if jain_str:
+                try:
+                    jain_values.append(float(jain_str.replace(",", ".")))
+                except ValueError:
+                    pass
+            
+            # Throughput (kbps)
+            tp_str = row.get("dl_throughput_sum_kbps", "")
+            if tp_str:
+                try:
+                    throughput_values.append(float(tp_str.replace(",", ".")))
+                except ValueError:
+                    pass
+            
+            # Spectral Efficiency (bps/Hz)
+            se_str = row.get("dl_spectral_efficiency_bps_hz", "")
+            if se_str:
+                try:
+                    se_values.append(float(se_str.replace(",", ".")))
+                except ValueError:
+                    pass
+            
+            # PRB Utilization (%)
+            prb_str = row.get("dl_prb_utilization_pct", "")
+            if prb_str:
+                try:
+                    prb_values.append(float(prb_str.replace(",", ".")))
+                except ValueError:
+                    pass
+    
+    # Усредняем
+    if jain_values:
+        result["jain_fairness"] = sum(jain_values) / len(jain_values)
+    if throughput_values:
+        result["avg_throughput_kbps"] = sum(throughput_values) / len(throughput_values)
+    if se_values:
+        result["avg_se"] = sum(se_values) / len(se_values)
+    if prb_values:
+        result["avg_prb_utilization_pct"] = sum(prb_values) / len(prb_values)
+    
+    return result
