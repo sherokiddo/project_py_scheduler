@@ -62,16 +62,22 @@ class _AllocationGridView(LegacyGridView):
         return True
 
     def release_user(self, uid):
-        blocks = self.acquired.get(uid)
+        """Освободить все выданные UE RBG; при частичном сбое завершить очистку."""
+        blocks = self.acquired.pop(uid, None)
         if not blocks:
-            return
+            return True
+        failed = []
         for i in sorted({rb // self.rbg_size() for rb in blocks}):
-            if not self._grid.RELEASE_RBG(self.tti, i):
-                raise RuntimeError(f"Failed to release RBG {i} for UE {uid}")
-            group = self.rbg_indices(i)
-            blocks.difference_update(group)
-            self.free.update(group)
-        del self.acquired[uid]
+            if self._grid.RELEASE_RBG(self.tti, i):
+                self.free.update(self.rbg_indices(i))
+            else:
+                failed.append(i)
+        if failed:
+            logging.getLogger(__name__).error(
+                "TTI %s UE %s failed to release RBGs %s", self.tti, uid, failed
+            )
+            return False
+        return True
 
     def commit(self, plan):
         """Применять проверенный план последовательно. При отказе снять свои выдачи."""

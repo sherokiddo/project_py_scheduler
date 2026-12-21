@@ -391,23 +391,31 @@ class SchedulerInterface:
         attempted = len(ues_with_pdcch) + self._last_pdcch_blocked_count
         if attempted < len(priority_list_filtered):
             # Не учитывать резервных кандидатов после заполнения квоты.
-            priority_list = priority_list[:attempted]
             priority_list_filtered = priority_list_filtered[:attempted]
+            attempted_ids = {u["UE_ID"] for u in priority_list_filtered}
+            priority_list = [u for u in priority_list if u["UE_ID"] in attempted_ids]
         self._last_priority_list = priority_list_filtered
         self._last_priority_list_full = priority_list
         self._last_priority_list_size = len(priority_list)
-        self._last_avg_priority_value = sum(u.get('priority', 0) for u in priority_list) / len(priority_list)
+        self._last_avg_priority_value = (
+            sum(u.get('priority', 0) for u in priority_list) / len(priority_list)
+            if priority_list
+            else 0.0
+        )
         if not ues_with_pdcch:
             self._on_pdcch_blocked_all(len(windowed_ues))
             return self._empty_result(preserve_pdcch_blocked=True)
 
         # ЭТАП 6: PDSCH allocation
         self._last_ue_capacity_bits = {}
-        allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
-        for user in ues_with_pdcch:
-            if not allocation.get(user['UE_ID']):
-                self.pdcch_manager.release_cce(user['UE_ID'])
-                user['allocated_cce'] = 0
+        allocation = {}
+        try:
+            allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
+        finally:
+            for user in ues_with_pdcch:
+                if not allocation.get(user['UE_ID']):
+                    self.pdcch_manager.release_cce(user['UE_ID'])
+                    user['allocated_cce'] = 0
 
         # ЭТАП 7: Buffer processing
         self._process_buffers(tti, users, allocation)
@@ -921,9 +929,14 @@ class SchedulerInterface:
 
                 continue
 
-            if self._multiplexing is not None:
+            prepared = (
+                self._last_allocation_result.ue_grants
+                if self._last_allocation_result is not None
+                else None
+            )
+            if self._multiplexing is not None and prepared is not None and ueid in prepared:
                 # Стратегия уже отработала до фиксации PRB и состояния ротации.
-                grants = self._last_allocation_result.ue_grants[ueid]
+                grants = prepared[ueid]
             else:
                 grants = self._logical_channel_multiplexing(
                     max_bytes, buffer_manager.get_buffer_status(ueid)
