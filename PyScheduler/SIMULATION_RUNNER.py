@@ -32,7 +32,6 @@
 # Изменения v1.1.0 (круг 2):
 # - Трёхуровневая логика _setup_traffic: кастомные профили > пресет > одна модель.
 # - Добавлены методы _build_custom_profiles и _collect_model_params.
-# - Интерфейс ISimulationRunner перенесён из отдельного файла в этот модуль.
 #------------------------------------------------------------------------------
 """
 
@@ -51,47 +50,7 @@ from CHANNEL_MODEL import ChannelInterface, ChannelModel
 from TRAFFIC_MODEL import TrafficModelFactory
 import GLOBALS
 
-from abc import ABC, abstractmethod
-from typing import Any
-
-
-class ISimulationRunner(ABC):
-    """Контракт сборщика сценария."""
-
-    @abstractmethod
-    def run(self, spec: Any) -> str:
-        """Собирает сценарий, запускает SM, возвращает file_prefix."""
-        ...
-
-    @abstractmethod
-    def list_scenarios(self) -> List[str]:
-        """Доступные сценарии симуляции."""
-        ...
-
-    @abstractmethod
-    def list_algorithms(self) -> List[str]:
-        """Доступные алгоритмы планировщика."""
-        ...
-
-    @abstractmethod
-    def list_channel_models(self) -> List[str]:
-        """Доступные модели канала."""
-        ...
-
-    @abstractmethod
-    def list_traffic_models(self) -> List[str]:
-        """Доступные модели трафика."""
-        ...
-
-    @abstractmethod
-    def list_mobility_models(self) -> List[str]:
-        """Доступные модели мобильности."""
-        ...
-
-    @abstractmethod
-    def get_qos_preset(self) -> List[Dict]:
-        """Структура bearer-пресета для сценария qos."""
-        ...
+from ISimulationRunner import ISimulationRunner
 
 
 class SimulationRunner(ISimulationRunner):
