@@ -29,7 +29,7 @@
 # Автор: Кудрявцев Александр
 #
 # Зависимости:
-# - ISimulationRunner.py (контракт раннера, внедряется через DI)
+# - ISimulationRunner.py (контракт раннера и параметры моделей трафика)
 # Опосредованные зависимости (через фабрику раннеров):
 # - SIMULATION_RUNNER.py (сборщик сценария)
 # - SIMULATION_MANAGER.py (оркестратор TTI-цикла)
@@ -65,8 +65,8 @@
 # - Реализован парсинг CSV StatsManager (locale='ru', разделитель ';').
 #
 # Изменения v1.1.1:
-# - Требования к параметрам моделей трафика вынесены в _TRAFFIC_MODEL_PARAMS:
-#   единственный источник для TrafficConfig и BearerProfile.
+# - Требования к параметрам моделей берутся из контракта (TRAFFIC_MODEL_PARAMS):
+#   единственный источник для API и раннера.
 # - Добавлена валидация BSConfig, SchedulerConfig, StatsConfig.
 # - validate() проверяет model_type трафика и mobility_model по реестрам раннера.
 # - ue_id профилей проверяется на диапазон [1, ues.count].
@@ -82,21 +82,11 @@ from typing import Optional, List, Dict, Any, Callable, Tuple
 from pathlib import Path
 import csv
 
-from ISimulationRunner import ISimulationRunner
+from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
 
 # ==============================================================================
 # 1. КОНФИГИ (ВХОД)
 # ==============================================================================
-
-# Единственный источник требований к параметрам моделей трафика.
-# Используется и TrafficConfig, и BearerProfile — чтобы при добавлении
-# модели не пришлось править валидацию в двух местах.
-_TRAFFIC_MODEL_PARAMS: Dict[str, Tuple[str, ...]] = {
-    "Poisson": ("packet_rate",),
-    "OnOff": ("duration_on", "duration_off", "packet_rate"),
-    "Periodic": ("packet_interval", "packet_size"),
-    "ConstBitrate": ("bitrate", "packet_size"),
-}
 
 _METRIC_LEVELS: Tuple[str, ...] = ("none", "basic", "advanced", "full")
 
@@ -114,9 +104,9 @@ def _validate_traffic_model(model_type: str, source: Any) -> None:
         ValueError: Модель не поддерживается, параметр отсутствует
             или packet_rate неположительный.
     """
-    required = _TRAFFIC_MODEL_PARAMS.get(model_type)
+    required = TRAFFIC_MODEL_PARAMS.get(model_type)
     if required is None:
-        supported = ", ".join(sorted(_TRAFFIC_MODEL_PARAMS))
+        supported = ", ".join(sorted(TRAFFIC_MODEL_PARAMS))
         raise ValueError(
             f"Модель '{model_type}' не поддерживается конфигурацией трафика. "
             f"Доступные: {supported}"

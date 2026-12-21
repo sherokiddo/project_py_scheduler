@@ -7,12 +7,13 @@
 # Stats), настраивает модели (Traffic, Mobility), передаёт в SimulationManager
 # и запускает симуляцию. Возвращает file_prefix для API.
 #
-# Версия: 1.1.0
-# Дата последнего изменения: 2026-12-20
+# Версия: 1.1.1
+# Дата последнего изменения: 2026-12-21
 # Версия Python Kernel: 3.12.9
 # Автор: Кудрявцев Александр
 #
 # Зависимости:
+# - ISimulationRunner.py (контракт раннера)
 # - BS_MODULE.py (базовая станция)
 # - UE_MODULE.py (пользователи)
 # - RES_GRID.py (ресурсная сетка)
@@ -32,12 +33,22 @@
 # Изменения v1.1.0 (круг 2):
 # - Трёхуровневая логика _setup_traffic: кастомные профили > пресет > одна модель.
 # - Добавлены методы _build_custom_profiles и _collect_model_params.
+#
+# Изменения v1.1.1:
+# - _collect_model_params фильтрует параметры по модели: TrafficConfig несёт
+#   дефолтный packet_rate, который не должен попадать в Periodic/ConstBitrate.
+# - Требования к параметрам берутся из контракта (TRAFFIC_MODEL_PARAMS).
+# - Пресет qos масштабирует packet_rate только для моделей, которые его принимают.
+# - Убран неиспользуемый импорт ChannelModel.
+# - Аннотации spec через TYPE_CHECKING, без runtime-зависимости от API_MODULE.
 #------------------------------------------------------------------------------
 """
 
-import numpy as np
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, TYPE_CHECKING
 
+import numpy as np
+
+from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
 from SIMULATION_MANAGER import (
     SimulationManager, StatisticsConfig, LevelsConfig, MetricLevel, StatsManager,
 )
@@ -46,11 +57,12 @@ from UE_MODULE import UECollection
 from RES_GRID import RES_GRID_LTE
 from SCHEDULER import SchedulerInterface
 from MOBILITY_MODEL import MapBorders, MobilityInterface
-from CHANNEL_MODEL import ChannelInterface, ChannelModel
+from CHANNEL_MODEL import ChannelInterface
 from TRAFFIC_MODEL import TrafficModelFactory
 import GLOBALS
 
-from ISimulationRunner import ISimulationRunner
+if TYPE_CHECKING:
+    from API_MODULE import SimulationSpec
 
 
 class SimulationRunner(ISimulationRunner):
@@ -74,7 +86,7 @@ class SimulationRunner(ISimulationRunner):
     def __init__(self, sm_factory: Callable[[], SimulationManager] = SimulationManager):
         self._sm_factory = sm_factory
 
-    def run(self, spec) -> str:
+    def run(self, spec: "SimulationSpec") -> str:
         """Собрать сценарий, запустить симуляцию, вернуть file_prefix."""
         # 1. Глобальное состояние
         self._setup_seed_and_map(spec)
@@ -108,24 +120,24 @@ class SimulationRunner(ISimulationRunner):
 
         # 6. Префикс для API
         return spec.stats.file_prefix
-    
-    def _setup_seed_and_map(self, spec) -> None:
+
+    def _setup_seed_and_map(self, spec: "SimulationSpec") -> None:
         """
         Сброс глобального состояния перед прогоном.
+
         SEED присваивается всегда (включая None) для изоляции прогонов.
-        Словари ChannelModel являются атрибутами экземпляра, 
-        поэтому они автоматически инициализируются пустыми при создании нового объекта.
+        Словари состояния ChannelModel — атрибуты экземпляра, они пустые
+        у каждой новой модели, явная очистка не требуется.
         """
         GLOBALS.SEED = spec.seed
         GLOBALS.CURRENT_TIME = 0
         if spec.seed is not None:
             np.random.seed(spec.seed)
 
-        # Сброс синглтона границ карты
         MapBorders.reset()
         MapBorders(spec.ues.x_min, spec.ues.x_max, spec.ues.y_min, spec.ues.y_max)
 
-    def _build_bs(self, spec) -> BaseStation:
+    def _build_bs(self, spec: "SimulationSpec") -> BaseStation:
         """
         Создать БС. Режим буфера выводится из сценария:
         для qos всегда Layered, иначе — по флагу пользователя.
@@ -141,7 +153,8 @@ class SimulationRunner(ISimulationRunner):
             enable_tdl=spec.bs.enable_tdl,
         )
 
-    def _build_ues(self, spec, bs) -> UECollection:
+    def _build_ues(self, spec: "SimulationSpec", bs: BaseStation) -> UECollection:
+        """Создать UE и зарегистрировать их на БС."""
         ues = UECollection()
         ues.ADD_RANDOM_USERS(
             num_ue=spec.ues.count,
@@ -152,11 +165,13 @@ class SimulationRunner(ISimulationRunner):
         ues.REG_USERS_TO_BS(bs)
         return ues
 
-    def _build_grid(self, spec, bs) -> RES_GRID_LTE:
+    def _build_grid(self, spec: "SimulationSpec", bs: BaseStation) -> RES_GRID_LTE:
+        """Создать ресурсную сетку. Один кадр = 10 TTI."""
         num_frames = int(np.ceil(spec.duration / 10))
         return RES_GRID_LTE(bandwidth=bs.bandwidth, num_frames=num_frames)
 
-    def _build_scheduler(self, spec, grid, bs):
+    def _build_scheduler(self, spec: "SimulationSpec", grid: RES_GRID_LTE, bs: BaseStation):
+        """Создать планировщик через фабрику ядра."""
         return SchedulerInterface.create(
             algorithm=spec.scheduler.algorithm,
             lte_grid=grid,
@@ -170,7 +185,7 @@ class SimulationRunner(ISimulationRunner):
             verbose_pdcch=spec.verbose,
         )
 
-    def _build_stats(self, spec, scheduler) -> Optional[StatsManager]:
+    def _build_stats(self, spec: "SimulationSpec", scheduler) -> Optional[StatsManager]:
         """
         Собрать StatsManager. Возвращает None при stats.enabled=False.
         history_max_len считается из duration/collect_interval.
@@ -192,84 +207,88 @@ class SimulationRunner(ISimulationRunner):
         )
         return StatsManager(scheduler, stats_cfg)
 
-    def _setup_traffic(self, sm, ues, spec) -> None:
+    def _setup_traffic(self, sm: SimulationManager, ues: UECollection,
+                       spec: "SimulationSpec") -> None:
         """
         Настройка трафика. Три уровня приоритета:
         1. Кастомные профили (круг 2) — если заданы
         2. Пресет для qos (круг 1.2)
         3. Одна модель для simple (круг 1.1)
         """
-        # Приоритет 1: кастомные профили (круг 2)
         if spec.traffic_profiles is not None:
             sm.setup_traffic_profiles(self._build_custom_profiles(spec))
             return
 
-        # Приоритет 2: пресет для qos (круг 1.2)
         if spec.scenario == "qos":
             sm.setup_traffic_profiles(self._build_qos_profiles(ues, spec))
             return
 
-        # Приоритет 3: одна модель для simple (круг 1.1)
+        params = self._collect_model_params(spec.traffic)
         for ue in ues.GET_ALL_USERS():
             sm.setup_ue_traffic(
                 ue_id=ue.UE_ID,
                 model_type=spec.traffic.model_type,
-                **self._collect_model_params(spec.traffic),
+                **params,
             )
 
-    def _build_qos_profiles(self, ues, spec) -> List[Dict]:
+    def _build_qos_profiles(self, ues: UECollection, spec: "SimulationSpec") -> List[Dict]:
         """
         Развернуть пресет в список профилей для setup_traffic_profiles.
-        packet_rate ограничен снизу 1.0 (защита от деления на ноль).
+
+        packet_rate делится по долям пресета и ограничен снизу 1.0.
+        Модели без packet_rate (Periodic, ConstBitrate) получают одинаковые
+        параметры на каждый bearer — делить там нечего.
         """
+        base_params = self._collect_model_params(spec.traffic)
         profiles = []
         for ue in ues.GET_ALL_USERS():
             bearers = []
             for qci, share in self._QOS_PRESET:
+                params = dict(base_params)
+                if "packet_rate" in params:
+                    params["packet_rate"] = max(1.0, params["packet_rate"] * share)
                 bearers.append({
                     "model_type": spec.traffic.model_type,
                     "qci": qci,
-                    "packet_rate": max(1.0, spec.traffic.packet_rate * share),
+                    **params,
                 })
             profiles.append({"ue_id": ue.UE_ID, "bearers": bearers})
         return profiles
-    
-    def _build_custom_profiles(self, spec) -> List[Dict]:
-        """
-        Конвертирует DTO-профили (круг 2) в формат для
-        setup_traffic_profiles. Собирает только заданные параметры модели.
-        """
+
+    def _build_custom_profiles(self, spec: "SimulationSpec") -> List[Dict]:
+        """Конвертировать DTO-профили в формат setup_traffic_profiles."""
         profiles = []
         for profile in spec.traffic_profiles:
             bearers = []
-            for b in profile.bearers:
-                bearer_dict = {
-                    "model_type": b.model_type,
-                    "qci": b.qci,
-                }
-                bearer_dict.update(self._collect_model_params(b))
-                bearers.append(bearer_dict)
+            for bearer in profile.bearers:
+                bearers.append({
+                    "model_type": bearer.model_type,
+                    "qci": bearer.qci,
+                    **self._collect_model_params(bearer),
+                })
             profiles.append({"ue_id": profile.ue_id, "bearers": bearers})
         return profiles
 
-    def _collect_model_params(self, obj) -> Dict:
+    def _collect_model_params(self, source) -> Dict:
         """
-        Собирает только заданные (не None) параметры модели трафика.
-        Работает и с TrafficConfig, и с BearerProfile.
+        Собрать параметры, относящиеся к модели источника.
+
+        Отбор идёт по TRAFFIC_MODEL_PARAMS, а не по признаку "не None":
+        TrafficConfig.packet_rate имеет дефолт 5000.0 и присутствует всегда,
+        но Periodic и ConstBitrate его не принимают.
+
+        Args:
+            source: TrafficConfig или BearerProfile.
+
+        Returns:
+            Словарь параметров для конструктора модели трафика.
         """
+        allowed = TRAFFIC_MODEL_PARAMS.get(source.model_type, ())
         params = {}
-        if getattr(obj, "packet_rate", None) is not None:
-            params["packet_rate"] = obj.packet_rate
-        if getattr(obj, "duration_on", None) is not None:
-            params["duration_on"] = obj.duration_on
-        if getattr(obj, "duration_off", None) is not None:
-            params["duration_off"] = obj.duration_off
-        if getattr(obj, "packet_interval", None) is not None:
-            params["packet_interval"] = obj.packet_interval
-        if getattr(obj, "packet_size", None) is not None:
-            params["packet_size"] = obj.packet_size
-        if getattr(obj, "bitrate", None) is not None:
-            params["bitrate"] = obj.bitrate
+        for name in allowed:
+            value = getattr(source, name, None)
+            if value is not None:
+                params[name] = value
         return params
 
     # ==================================================================
@@ -277,23 +296,25 @@ class SimulationRunner(ISimulationRunner):
     # ==================================================================
 
     def list_scenarios(self) -> List[str]:
+        """Сценарии, которые умеет собирать раннер."""
         return ["simple", "qos"]
 
     def list_algorithms(self) -> List[str]:
+        """Алгоритмы планировщика из реестра ядра."""
         return SchedulerInterface.available_algorithms()
 
     def list_channel_models(self) -> List[str]:
+        """Модели канала из реестра ядра."""
         return list(ChannelInterface.get_conditions().keys())
 
     def list_traffic_models(self) -> List[str]:
+        """Модели трафика из реестра ядра."""
         return TrafficModelFactory.get_available_models()
 
     def list_mobility_models(self) -> List[str]:
+        """Модели мобильности из реестра ядра."""
         return list(MobilityInterface.get_models().keys())
 
     def get_qos_preset(self) -> List[Dict]:
         """Структура пресета для отображения в CLI."""
-        return [
-            {"qci": qci, "share": share}
-            for qci, share in self._QOS_PRESET
-        ]
+        return [{"qci": qci, "share": share} for qci, share in self._QOS_PRESET]
