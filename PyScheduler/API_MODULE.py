@@ -123,6 +123,39 @@ class TrafficConfig:
                 raise ValueError("Для модели ConstBitrate нужны bitrate и packet_size")
 
 
+@dataclass(frozen=True)
+class BearerProfile:
+    """
+    Профиль одного потока трафика (круг 2).
+    Неизменяемый: проходит через несколько слоёв
+    (API -> Runner -> SM -> PacketManager), мутация недопустима.
+    """
+    qci: int
+    model_type: str
+    packet_rate: Optional[float] = None
+    duration_on: Optional[float] = None
+    duration_off: Optional[float] = None
+    packet_interval: Optional[float] = None
+    packet_size: Optional[int] = None
+    bitrate: Optional[str] = None
+
+    def __post_init__(self):
+        if not 1 <= self.qci <= 9:
+            raise ValueError(f"QCI должен быть от 1 до 9, получено {self.qci}")
+        if self.model_type == "Poisson":
+            if self.packet_rate is None or self.packet_rate <= 0:
+                raise ValueError("Для Poisson packet_rate должен быть > 0")
+        if self.model_type == "OnOff":
+            if self.duration_on is None or self.duration_off is None:
+                raise ValueError("Для OnOff нужны duration_on и duration_off")
+        if self.model_type == "Periodic":
+            if self.packet_interval is None or self.packet_size is None:
+                raise ValueError("Для Periodic нужны packet_interval и packet_size")
+        if self.model_type == "ConstBitrate":
+            if self.bitrate is None or self.packet_size is None:
+                raise ValueError("Для ConstBitrate нужны bitrate и packet_size")
+            
+
 @dataclass(slots=True)
 class SimulationSpec:
     """Полный конфиг симуляции."""
