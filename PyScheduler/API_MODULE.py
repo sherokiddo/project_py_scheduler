@@ -154,7 +154,29 @@ class BearerProfile:
         if self.model_type == "ConstBitrate":
             if self.bitrate is None or self.packet_size is None:
                 raise ValueError("Для ConstBitrate нужны bitrate и packet_size")
-            
+
+
+@dataclass(frozen=True)
+class UEProfile:
+    """
+    Профиль одного UE с набором потоков (круг 2).
+    Неизменяемый по тем же причинам что и BearerProfile.
+    Ограничения из ядра: максимум 8 DRB, QCI уникальны в пределах UE.
+    """
+    ue_id: int
+    bearers: tuple  # Tuple[BearerProfile, ...]
+
+    def __post_init__(self):
+        if self.ue_id <= 0:
+            raise ValueError(f"ue_id должен быть > 0, получено {self.ue_id}")
+        if len(self.bearers) == 0:
+            raise ValueError("UE должен иметь хотя бы один поток")
+        if len(self.bearers) > 8:
+            raise ValueError(f"UE не может иметь больше 8 потоков (лимит LTE), получено {len(self.bearers)}")
+        qcis = [b.qci for b in self.bearers]
+        if len(set(qcis)) != len(qcis):
+            raise ValueError("QCI потоков должны быть уникальны в пределах UE")           
+
 
 @dataclass(slots=True)
 class SimulationSpec:
