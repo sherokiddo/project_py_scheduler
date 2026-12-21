@@ -1,29 +1,69 @@
 """
-API_MODULE.py — прослойка между ядром и внешними интерфейсами (CLI, FastAPI).
-
-Структура:
-0: Импорты
-1: Конфиги (вход)      — SimulationSpec + вложенные DTO
-2: Результат (выход)   — SimulationResult
-3: ISimulationAPI (ABC)
-4: SimulationAPI (реализация)
-5: Парсинг файлов      — временный, до согласования формата
-
-Новая архитектура (v2):
-    CLI / FastAPI 
-        ↓ (SimulationSpec)
-    SimulationAPI(ISimulationAPI)
-        ↓ (runner.run(spec))
-    SimulationRunner(ISimulationRunner)
-        ↓ (создает BS, UE, Scheduler и т.д.)
-    SimulationManager.start_simulation()
-        ↓ (пишет файлы)
-    API парсит CSV → SimulationResult
-
-# Версия: 1.0.1
-# Дата последнего изменения: 22.11.2026
-# Автор: Кудрявцев Александр
+#------------------------------------------------------------------------------
+# Модуль: API_MODULE - прослойка между ядром и внешними интерфейсами
+#------------------------------------------------------------------------------
+# Описание:
+# Принимает SimulationSpec от внешнего потребителя (CLI, FastAPI),
+# валидирует его, передаёт в SimulationRunner и возвращает
+# SimulationResult. Не создаёт объекты ядра напрямую — сборка
+# сценария вынесена в Runner (архитектура v2).
+#
+# Архитектура (v2):
+#     CLI / FastAPI
+#         | (SimulationSpec)
+#         v
+#     SimulationAPI(ISimulationAPI)
+#         | (runner.run(spec))
+#         v
+#     SimulationRunner(ISimulationRunner)
+#         | (создаёт BS, UE, Scheduler и т.д.)
+#         v
+#     SimulationManager.start_simulation()
+#         | (пишет файлы)
+#         v
+#     API парсит CSV -> SimulationResult
+#
+# Версия: 1.1.0
+# Дата последнего изменения: 2026-12-20
 # Версия Python Kernel: 3.12.9
+# Автор: Кудрявцев Александр
+#
+# Зависимости:
+# - ISimulationRunner.py (контракт раннера, внедряется через DI)
+# Опосредованные зависимости (через фабрику раннеров):
+# - SIMULATION_RUNNER.py (сборщик сценария)
+# - SIMULATION_MANAGER.py (оркестратор TTI-цикла)
+#
+# Структура модуля:
+# 0: Импорты
+# 1: Конфиги (вход)      — SimulationSpec + вложенные DTO
+# 2: Результат (выход)   — SimulationResult
+# 3: ISimulationAPI (ABC)
+# 4: SimulationAPI (реализация)
+# 5: Парсинг файлов      — временный, до согласования формата
+#
+# Изменения v1.0.0:
+# - Первоначальная версия. Архитектура v2.
+# - DTO: SimulationSpec, BSConfig, UEConfig, SchedulerConfig, StatsConfig.
+# - Контракт ISimulationAPI с методами run, validate, list_*.
+# - DI через runner_factory. Хардкод списков удалён, делегирование в Runner.
+# - Валидация разделена: инварианты в __post_init__, совместимость в validate().
+#
+# Изменения v1.0.1 (круг 1.2):
+# - Добавлен сценарий qos: get_default_spec(scenario) возвращает
+#   эталонный конфиг для обоих сценариев.
+# - Добавлен get_qos_preset() — структура bearer-пресета для отображения в CLI.
+# - StatsConfig расширен полем qos_level.
+# - get_default_spec объявлен в ISimulationAPI как абстрактный метод.
+#
+# Изменения v1.1.0 (круг 2):
+# - Добавлены DTO профилей трафика: BearerProfile (frozen), UEProfile (frozen).
+# - SimulationSpec расширен полем traffic_profiles: Optional[List[UEProfile]].
+# - Валидация профилей: scenario, count, ue_id, QCI, лимит 8 DRB.
+# - TrafficConfig расширен параметрами моделей (OnOff, Periodic, ConstBitrate).
+# - Снято ограничение "только Poisson" — каждая модель несёт свои параметры.
+# - _parse_stats_files остаётся заглушкой до согласования формата с наставником.
+#------------------------------------------------------------------------------
 """
 
 from abc import ABC, abstractmethod
