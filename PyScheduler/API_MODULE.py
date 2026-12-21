@@ -71,6 +71,7 @@
 # - validate() проверяет model_type трафика и mobility_model по реестрам раннера.
 # - ue_id профилей проверяется на диапазон [1, ues.count].
 # - UEProfile.bearers типизирован, элементы проверяются, список приводится к tuple.
+# - packet_interval типизирован как int: PeriodicModel не принимает float.
 # - Пути в SimulationResult отражают реальное наличие файлов.
 # - Парсинг CSV: общий сбор колонок, аннотация возврата учитывает None.
 #------------------------------------------------------------------------------
@@ -90,19 +91,22 @@ from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
 
 _METRIC_LEVELS: Tuple[str, ...] = ("none", "basic", "advanced", "full")
 
+# Параметры, которые ядро принимает только целыми (PeriodicModel).
+_INT_TRAFFIC_PARAMS: Tuple[str, ...] = ("packet_interval", "packet_size")
+
 
 def _validate_traffic_model(model_type: str, source: Any) -> None:
     """
     Проверить, что модель трафика известна конфигурации и все её
-    обязательные параметры заданы.
+    обязательные параметры заданы и имеют допустимый тип.
 
     Args:
         model_type: Название модели трафика.
         source: Объект с полями параметров (TrafficConfig или BearerProfile).
 
     Raises:
-        ValueError: Модель не поддерживается, параметр отсутствует
-            или packet_rate неположительный.
+        ValueError: Модель не поддерживается, параметр отсутствует,
+            целочисленный параметр передан дробным или значение неположительное.
     """
     required = TRAFFIC_MODEL_PARAMS.get(model_type)
     if required is None:
@@ -117,6 +121,15 @@ def _validate_traffic_model(model_type: str, source: Any) -> None:
         raise ValueError(
             f"Для модели {model_type} обязательны параметры: {', '.join(missing)}"
         )
+
+    for name in _INT_TRAFFIC_PARAMS:
+        value = getattr(source, name, None)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} должен быть целым числом, получено {value!r}")
+        if value <= 0:
+            raise ValueError(f"{name} должен быть > 0, получено {value}")
 
     rate = getattr(source, "packet_rate", None)
     if rate is not None and rate <= 0:
@@ -229,7 +242,7 @@ class TrafficConfig:
     duration_on: Optional[float] = None
     duration_off: Optional[float] = None
     # Periodic
-    packet_interval: Optional[float] = None
+    packet_interval: Optional[int] = None
     packet_size: Optional[int] = None
     # ConstBitrate
     bitrate: Optional[str] = None
@@ -251,7 +264,7 @@ class BearerProfile:
     packet_rate: Optional[float] = None
     duration_on: Optional[float] = None
     duration_off: Optional[float] = None
-    packet_interval: Optional[float] = None
+    packet_interval: Optional[int] = None
     packet_size: Optional[int] = None
     bitrate: Optional[str] = None
 
