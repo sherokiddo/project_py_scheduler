@@ -386,7 +386,7 @@ class SimulationAPI(ISimulationAPI):
 
         csv_path = f"{file_prefix}.csv"
         detailed_csv_path = f"{file_prefix}_detailed.csv"
-        metrics = _parse_stats_files(csv_path, detailed_csv_path)
+        metrics = _parse_stats_files(csv_path)
 
         return SimulationResult(
             duration_tti=spec.duration,
@@ -482,12 +482,12 @@ class SimulationAPI(ISimulationAPI):
 # 5. ПАРСИНГ ФАЙЛОВ (ВРЕМЕННЫЙ)
 # ==============================================================================
 
-def _parse_stats_files(csv_path: str, detailed_csv_path: str) -> Dict[str, float]:
+def _parse_stats_files(csv_path: str) -> Dict[str, float]:
     """
-    Парсинг CSV файлов, сгенерированных StatsManager.
-    
+    Парсинг основного CSV, сгенерированного StatsManager.
+
     Формат: разделитель ';', числа с запятой (locale='ru').
-    Усредняем метрики по всем TTI.
+    Метрики усредняются по всем TTI.
     """
     import csv
     from pathlib import Path
