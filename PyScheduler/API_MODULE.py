@@ -196,6 +196,7 @@ class SimulationSpec:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     stats: StatsConfig = field(default_factory=StatsConfig)
     traffic: TrafficConfig = field(default_factory=TrafficConfig)
+    traffic_profiles: Optional[List[UEProfile]] = None  # круг 2: кастомные профили
 
     def __post_init__(self):
         if self.duration <= 0:
@@ -208,6 +209,17 @@ class SimulationSpec:
             raise ValueError(f"Интервал канала должен быть > 0, получено {self.channel_interval}")
         if self.scenario not in {"simple", "qos"}:
             raise ValueError(f"Неизвестный сценарий '{self.scenario}'. Допустимые: simple, qos")
+        if self.traffic_profiles is not None:  # Валидация кастомных профилей (круг 2)
+            if self.scenario != "qos":
+                raise ValueError("traffic_profiles допустимы только при scenario='qos'")
+            if len(self.traffic_profiles) != self.ues.count:
+                raise ValueError(
+                    f"Количество профилей ({len(self.traffic_profiles)}) "
+                    f"не совпадает с ues.count ({self.ues.count})"
+                )
+            ue_ids = [p.ue_id for p in self.traffic_profiles]
+            if len(set(ue_ids)) != len(ue_ids):
+                raise ValueError("ue_id в профилях должны быть уникальными")
 
 
 # ==============================================================================
