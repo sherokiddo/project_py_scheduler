@@ -155,17 +155,15 @@ class SimulationRunner(ISimulationRunner):
         """
         Сброс глобального состояния перед прогоном.
         SEED присваивается всегда (включая None) для изоляции прогонов.
-        Словари ChannelModel очищаются для детерминизма.
+        Словари ChannelModel являются атрибутами экземпляра, 
+        поэтому они автоматически инициализируются пустыми при создании нового объекта.
         """
         GLOBALS.SEED = spec.seed
         GLOBALS.CURRENT_TIME = 0
         if spec.seed is not None:
             np.random.seed(spec.seed)
 
-        ChannelModel.SHADOW_FADING_INFO.clear()
-        ChannelModel.CHANNEL_COND_INFO.clear()
-        ChannelModel.O2I_INFO.clear()
-
+        # Сброс синглтона границ карты
         MapBorders.reset()
         MapBorders(spec.ues.x_min, spec.ues.x_max, spec.ues.y_min, spec.ues.y_max)
 
