@@ -14,9 +14,6 @@ PyScheduler/output.txt
 *.log
 logs/
 .venv
-test
-*:Zone.Identifier
-*Zone.Identifier*
 .git.accidental-backup/
 # Результаты запуска из корня репозитория
 /emp_stats.csv
@@ -26,7 +23,6 @@ test
 /emp_stats_detailed.json
 /lte_stats.csv
 /output.txt
-
 # Кэш pytest
 .pytest_cache/
 .DS_Store
