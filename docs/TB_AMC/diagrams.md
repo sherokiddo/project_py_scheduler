@@ -1,6 +1,6 @@
 ## Для AMC:
 
-> Актуализация 2026-11-01: [исправления по ревью AMC](AMC_REVIEW_FIXES.md) имеют приоритет над прежними предложениями ниже. Legacy-статистика и конструктор сохранены; TB вынесен в TRANSPORT_BLOCK.py, TBS исправлен на 88 в I_TBS=6/N_PRB=1, добавлен интерфейс политики MCS. AMC_METRICS и удаление get_stats сейчас не планируются.
+> Исторический материал. Текущая реализация описана в [спецификации AMC](specs/SPEC-FEAT-AMC-002.md) и [спецификации TB](specs/SPEC-FEAT-TB-002.md).
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
 
 ## Вынос AMC из SCHEDULER.py
 
-Статус: TO-BE обсуждается. Основание: [SPEC-FEAT-AMC-001](SPEC-FEAT-AMC-001.md).
+Снимок проектирования выноса AMC. Основание: [SPEC-FEAT-AMC-001](specs/SPEC-FEAT-AMC-001.md).
 Класс и таблицы уже перенесены в AMC.py, прежняя связь с Scheduler сохранена. `AdaptiveModulationAndConfig`
 в обсуждениях соответствует существующему `AdaptiveModulationAndCoding`.
 
@@ -92,7 +92,7 @@ classDiagram
 В целевой реализации AMC не содержит Scheduler, PDCCHManager, UE или callback на их состояние. Сейчас ссылка на Scheduler ещё существует.
 Статистика формируется снаружи по снимку примитивных данных. TbsCalculator и AmcMetricsCollector обозначают функции, не обязательные классы реализации.
 AmcViewAdapter принадлежит интеграционному слою, его TBS-расширение нужно обсуждать с Тимуром. Детали контрактов, первого этапа TBS и регрессии после каждого шага:
-[SPEC-FEAT-AMC-001](SPEC-FEAT-AMC-001.md).
+[SPEC-FEAT-AMC-001](specs/SPEC-FEAT-AMC-001.md).
 
 Основания AS-IS: SCHEDULER.py::SchedulerInterface.__init__,
 AMC.py::AdaptiveModulationAndCoding.GET_BITS_PER_RB/get_stats;

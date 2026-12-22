@@ -1,12 +1,12 @@
 # SPEC-FEAT-AMC-001 — Самостоятельный AMC: TBS, интерфейс и отделение статистики
 
-> Актуализация 2026-11-01: [исправления по ревью AMC](AMC_REVIEW_FIXES.md) имеют приоритет над прежними предложениями ниже. Legacy-статистика и конструктор сохранены; TB вынесен в TRANSPORT_BLOCK.py, TBS исправлен на 88 в I_TBS=6/N_PRB=1, добавлен интерфейс политики MCS. AMC_METRICS и удаление get_stats сейчас не планируются.
+> Исторический материал. Текущая реализация описана в [спецификации AMC](SPEC-FEAT-AMC-002.md) и [спецификации TB](SPEC-FEAT-TB-002.md).
 
 
 > Ответственный: Влад.  
 > Статус: механический перенос выполнен; самостоятельность AMC проектируется.  
 > Обновлено: 2026-10-30. Проверено по локальным исходникам; 
-> Связанные материалы: [features.md](features.md), [FEAT-TB-001](FEAT-TB-001.md), [audit.md](audit.md), [диаграммы](diagrams.md#вынос-amc-из-schedulerpy).
+> Связанные материалы: [features.md](../features.md), [FEAT-TB-001](SPEC-FEAT-TB-001.md), [audit.md](../audit.md), [диаграммы](../diagrams.md#вынос-amc-из-schedulerpy).
 
 ## 1. Цель
 
@@ -57,7 +57,7 @@
 | `TransportBlock.determination_of_size_TB()` | Проверяет MCS/PRB и читает таблицы GLOBALS. | Существующий расчёт следует централизовать, а не копировать в AMC. |
 | `StatsManager.collect()` и цикл `start_simulation()` | Вызывают `scheduler.amc.get_stats()`. | Оба потребителя должны перейти на новый источник статистики. |
 
-Источники: [AMC.py](../PyScheduler/AMC.py), [SCHEDULER.py](../PyScheduler/SCHEDULER.py), [SIMULATION_MANAGER.py](../PyScheduler/SIMULATION_MANAGER.py), [GLOBALS.py](../PyScheduler/GLOBALS.py).
+Источники: [AMC.py](../../../PyScheduler/AMC.py), [SCHEDULER.py](../../../PyScheduler/SCHEDULER.py), [SIMULATION_MANAGER.py](../../../PyScheduler/SIMULATION_MANAGER.py), [GLOBALS.py](../../../PyScheduler/GLOBALS.py).
 
 Локально проверены шесть алгоритмов. Приложенная спецификация Тимура описывает восемь алгоритмов и другую базу кода; её список и результаты тестов не считаются подтверждением локальной реализации.
 
@@ -294,8 +294,8 @@ classDiagram
 
 ## Связанные материалы
 
-- [features.md](features.md).
-- [FEAT-TB-001](FEAT-TB-001.md).
-- [README AMC/HARQ](Readme.md).
-- [Ревизия](audit.md).
+- [features.md](../features.md).
+- [FEAT-TB-001](SPEC-FEAT-TB-001.md).
+- [README AMC/HARQ](../Readme.md).
+- [Ревизия](../audit.md).
 - Приложенный `SPEC-FEAT-SCH-008.md`, v4, 2026-10-23, §5.3–5.4 и правила R1–R8: источник требований к интеграционному шву, не доказательство наличия интерфейсов в локальной копии.

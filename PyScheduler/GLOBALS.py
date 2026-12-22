@@ -1,3 +1,5 @@
+from numbers import Integral
+
 import numpy as np
 
 # =============================================================================
@@ -181,6 +183,18 @@ QCI_PROFILES = {
         "mbr": 1000000
     },
 }
+
+def is_integer(value: object) -> bool:
+    """Проверить тип целочисленного параметра симуляции.
+
+    Args:
+        value: Значение для проверки.
+
+    Returns:
+        True для целых Python и NumPy, включая ноль. Для bool возвращает False.
+    """
+    return isinstance(value, Integral) and not isinstance(value, bool)
+
 
 def is_gbr(qci: int) -> bool:
     """
