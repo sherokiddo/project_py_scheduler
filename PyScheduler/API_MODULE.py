@@ -74,6 +74,15 @@
 # - packet_interval типизирован как int: PeriodicModel не принимает float.
 # - Пути в SimulationResult отражают реальное наличие файлов.
 # - Парсинг CSV: общий сбор колонок, аннотация возврата учитывает None.
+#
+# Изменения v1.1.2 (правки по ревью PR #78):
+# - bandwidth ограничен LTE-полосами: RES_GRID_LTE и PDCCHManager принимают
+#   только {1.4, 3, 5, 10, 15, 20}.
+# - pcfich проверяется в validate() по полосе: для 1.4 МГц — {2,3,4}, иначе {1,2,3}.
+#   Из SchedulerConfig убран: связь двух DTO там недоступна.
+# - max_dl_cce_allowance <= 0 отклоняется: ядро это пропускает, что даёт
+#   тихую деградацию (throughput=0) вместо ошибки.
+# - QoS-алгоритмы отклоняются в сценарии simple: требуют Layered-буфер.
 #------------------------------------------------------------------------------
 """
 
@@ -153,8 +162,12 @@ class BSConfig:
             raise ValueError(f"Высота БС должна быть > 0, получено {self.height}")
         if self.frequency_GHz <= 0:
             raise ValueError(f"Частота должна быть > 0, получено {self.frequency_GHz}")
-        if self.bandwidth <= 0:
-            raise ValueError(f"Полоса должна быть > 0, получено {self.bandwidth}")
+        valid_bandwidths = {1.4, 3, 5, 10, 15, 20}
+        if self.bandwidth not in valid_bandwidths:
+            raise ValueError(
+                f"bandwidth должен быть одной из LTE-полос {sorted(valid_bandwidths)}, "
+                f"получено {self.bandwidth}"
+            )
 
 
 @dataclass(slots=True)
@@ -192,13 +205,15 @@ class SchedulerConfig:
     enable_window: bool = True
 
     def __post_init__(self):
-        if self.pcfich not in (1, 2, 3):
-            raise ValueError(f"pcfich должен быть 1, 2 или 3, получено {self.pcfich}")
         if self.window_size <= 0:
             raise ValueError(f"window_size должен быть > 0, получено {self.window_size}")
         if self.max_dl_ue_tti is not None and self.max_dl_ue_tti <= 0:
             raise ValueError(
                 f"max_dl_ue_tti должен быть > 0, получено {self.max_dl_ue_tti}"
+            )
+        if self.max_dl_cce_allowance is not None and self.max_dl_cce_allowance <= 0:
+            raise ValueError(
+                f"max_dl_cce_allowance должен быть > 0, получено {self.max_dl_cce_allowance}"
             )
 
 
@@ -537,6 +552,28 @@ class SimulationAPI(ISimulationAPI):
         if spec.scheduler.algorithm not in runner.list_algorithms():
             errors.append(f"Алгоритм '{spec.scheduler.algorithm}' не найден.")
 
+        # Знание о требованиях алгоритма к буферу принадлежит ядру.
+        # В SCHEDULER уже есть паттерн классовых атрибутов (channel_awareness,
+        # uses_rr_state) — предлагаю добавить requires_layered_buffer по аналогии
+        # и заменить это множество на runner-метод. Согласуется в PR #78.
+        qos_algorithms = {"QosAware", "BasicQosAware"}
+        if spec.scheduler.algorithm in qos_algorithms and spec.scenario == "simple":
+            errors.append(
+                f"Алгоритм '{spec.scheduler.algorithm}' требует Layered-буфер "
+                f"(сценарий 'qos'), но задан сценарий 'simple'."
+            )
+
+        # pcfich зависит от полосы: для 1.4 МГц допустимы 2/3/4, иначе 1/2/3
+        if spec.bs.bandwidth == 1.4:
+            valid_pcfich = {2, 3, 4}
+        else:
+            valid_pcfich = {1, 2, 3}
+        if spec.scheduler.pcfich not in valid_pcfich:
+            errors.append(
+                f"pcfich={spec.scheduler.pcfich} недопустим для bandwidth="
+                f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
+            )
+        
         if spec.bs.ch_model_type not in runner.list_channel_models():
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
