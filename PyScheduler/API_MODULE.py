@@ -598,13 +598,13 @@ class SimulationAPI(ISimulationAPI):
                 f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
             )
 
-        if spec.bs.ch_model_type not in runner.list_channel_models():
+        if spec.bs.ch_model_type not in self.list_channel_models():
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
         if spec.mobility_model not in runner.list_mobility_models():
             errors.append(f"Модель мобильности '{spec.mobility_model}' не найдена.")
 
-        traffic_models = runner.list_traffic_models()
+        traffic_models = self.list_traffic_models()
         if spec.traffic.model_type not in traffic_models:
             errors.append(f"Модель трафика '{spec.traffic.model_type}' не найдена.")
 
@@ -658,12 +658,16 @@ class SimulationAPI(ISimulationAPI):
         return self._runner_factory().list_algorithms()
 
     def list_channel_models(self) -> List[str]:
-        """Доступные модели каналов."""
-        return self._runner_factory().list_channel_models()
+        """Модели канала, работоспособные в текущем состоянии ядра."""
+        registry = self._runner_factory().list_channel_models()
+        # *-SC падают в run() из-за известного бага ядра #75.
+        # Исключение временное, снимается после мерджа #75.
+        return [m for m in registry if not m.endswith("-SC")]
 
     def list_traffic_models(self) -> List[str]:
-        """Доступные модели трафика."""
-        return self._runner_factory().list_traffic_models()
+        """Модели трафика, которые API умеет сконфигурировать."""
+        registry = self._runner_factory().list_traffic_models()
+        return [m for m in registry if m in TRAFFIC_MODEL_PARAMS]
 
     def list_mobility_models(self) -> List[str]:
         """Доступные модели мобильности."""
