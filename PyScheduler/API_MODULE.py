@@ -162,6 +162,9 @@ class BSConfig:
             raise ValueError(f"Высота БС должна быть > 0, получено {self.height}")
         if self.frequency_GHz <= 0:
             raise ValueError(f"Частота должна быть > 0, получено {self.frequency_GHz}")
+
+        # Дублирование констант из PDCCHManager._validate_parameters.
+        # Устраняется в задаче #81 (вынос в GLOBALS).
         valid_bandwidths = {1.4, 3, 5, 10, 15, 20}
         if self.bandwidth not in valid_bandwidths:
             raise ValueError(
@@ -553,9 +556,7 @@ class SimulationAPI(ISimulationAPI):
             errors.append(f"Алгоритм '{spec.scheduler.algorithm}' не найден.")
 
         # Знание о требованиях алгоритма к буферу принадлежит ядру.
-        # В SCHEDULER уже есть паттерн классовых атрибутов (channel_awareness,
-        # uses_rr_state) — предлагаю добавить requires_layered_buffer по аналогии
-        # и заменить это множество на runner-метод. Согласуется в PR #78.
+        # Временное решение до декларации в SCHEDULER: #80
         qos_algorithms = {"QosAware", "BasicQosAware"}
         if spec.scheduler.algorithm in qos_algorithms and spec.scenario == "simple":
             errors.append(
