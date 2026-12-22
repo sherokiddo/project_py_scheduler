@@ -413,7 +413,13 @@ class SimulationSpec:
 
 @dataclass(slots=True)
 class SimulationResult:
-    """Результат симуляции."""
+    """Результат симуляции.
+
+    jain_fairness и avg_spectral_efficiency заполняются только при
+    amc_level >= 'advanced': соответствующие колонки CSV StatsManager пишет
+    лишь с этого уровня. jain_fairness — среднее по TTI, а не итоговый JFI
+    из консоли SimulationManager.
+    """
     duration_tti: int
     algorithm: str
     num_ues: int
@@ -644,6 +650,7 @@ class SimulationAPI(ISimulationAPI):
                 scheduler=SchedulerConfig(algorithm="QosAware"),
                 stats=StatsConfig(
                     scheduler_level="advanced",
+                    amc_level="advanced",
                     qos_level="basic",
                 ),
             )
