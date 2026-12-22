@@ -27,10 +27,12 @@ sequenceDiagram
     participant P as DlBufferProcessor
     participant A as AMC
     participant B as BufferManager
+    S->>A: select_mcs до ранжирования
+    A-->>S: MCS для UE
     S->>S: Завершить назначение PDSCH
-    S->>P: process_tti(tti, ue_ids, cqi_by_ue, multiplex)
-    P->>A: select_mcs_and_tbs(context)
-    A-->>P: MCS и TBS в битах
+    S->>P: process_tti(tti, ue_ids, cqi_by_ue, multiplex, mcs_by_ue=...)
+    P->>A: get_tbs_bits(mcs, len(prbs))
+    A-->>P: TBS в битах
     P->>P: Проверить назначения и подготовить планы
     P->>B: get_buffer_status(ue_id)
     P->>S: Вызвать callback с бюджетом и статусами очередей
@@ -64,7 +66,7 @@ QoS-бюджет `allocation_flow` остаётся внутренним ист�
 ## 4. Формирование и содержимое TB
 
 1. До чтения очередей проверяются уникальность идентификаторов UE, принадлежность назначений списку UE, диапазон PRB и отсутствие пересечения назначений. Пустое назначение или WB-CQI 0 пропускается.
-2. AMC возвращает MCS и TBS на всё окончательное назначение. Стандартная политика выбирает MCS по WB-CQI. `TbPlan` хранит `tti`, `ue_id`, `prb_indices`, `mcs` и `tbs_bits`.
+2. Стандартная политика AMC выбирает MCS по WB-CQI до ранжирования UE. После распределения PRB обработчик получает TBS для этого MCS и числа назначенных PRB. `TbPlan` хранит `tti`, `ue_id`, `prb_indices`, `mcs` и `tbs_bits`.
 3. После извлечения и сверки размера создаётся TB только при положительном payload. `TbPlan.build()` передаёт в TB кортеж `PacketSnapshot` и проверяет равенство TBS блока и плана.
 4. `PacketSnapshot` копирует метаданные пакета или сегмента и LCID при выдаче. С этого момента блок владеет снимком. Последующие изменения исходного `Packet` или очереди не влияют на блок.
 

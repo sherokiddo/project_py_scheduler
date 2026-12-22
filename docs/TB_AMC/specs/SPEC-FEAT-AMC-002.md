@@ -7,7 +7,7 @@
 
 ## Модуль адаптивной модуляции и кодирования
 
-[AMC.py](../../../PyScheduler/AMC.py) предоставляет два расчёта. Scheduler использует `GET_BITS_PER_RB()` при предварительной оценке ресурсов и распределении PRB. После PDSCH обработчик вызывает `select_mcs_and_tbs()` для окончательного назначения и переводит размер блока в байтовый бюджет. Оба этапа получают один экземпляр AMC через setter планировщика.
+[AMC.py](../../../PyScheduler/AMC.py) предоставляет политику выбора MCS и расчёты ёмкости. До ранжирования Scheduler вызывает `select_mcs()` для каждого UE активного окна. Для оценки ресурсов и распределения PRB сохраняется `GET_BITS_PER_RB()`. После PDSCH обработчик вызывает `get_tbs_bits()` по зафиксированному MCS и числу назначенных PRB, затем переводит размер блока в байтовый бюджет.
 
 AMC определяет MCS и TBS. Scheduler определяет назначение, а выбор LC и извлечение данных описаны в [спецификации TB](SPEC-FEAT-TB-002.md). Публичные вызовы, импорт класса из SCHEDULER и формат статистики сохраняются.
 
@@ -58,6 +58,8 @@ class AmcConfig:
 
 ### Вход политики McsSelectionInput
 
+После обновления CQI и формирования активного окна Scheduler вызывает `select_mcs()` один раз для каждого UE окна. В этот момент доступны WB-CQI и SB-CQI. Поля `allocated_prbs` и `prb_to_subband` пусты. Ранжирование получает индекс через `user["mcs"]` в рабочей копии данных UE. Выбранные значения сохраняются только до следующего TTI.
+
 | Поле | Тип | Смысл |
 |---|---|---|
 | `wb_cqi` | `int` | Широкополосный CQI |
@@ -82,9 +84,9 @@ AdaptiveModulationAndCoding(
 |---|---|---|
 | `get_mcs_from_cqi(cqi)` | Индекс MCS | Старый интерфейс; всегда делегирует `legacy_mcs_selection`, независимо от подставленной новой политики |
 | `select_mcs(context)` | Индекс MCS 0–28 | Вызывает `mcs_policy.select_mcs`; проверяет, что результат является целым числом Python или NumPy и находится в диапазоне; иначе `ValueError` |
-| `select_mcs_and_tbs(context)` | Пара (индекс MCS, TBS в битах) | Требует WB-CQI 1–15 и непустое назначение в пределах таблицы. Используется DlBufferProcessor |
+| `select_mcs_and_tbs(context)` | Пара (индекс MCS, TBS в битах) | Требует WB-CQI 1–15 и непустое назначение в пределах таблицы. Сохранён для автономных вызовов |
 | `GET_BITS_PER_RB(cqi, n_ports=1)` | Целое число бит | Прежняя формульная оценка; используется рабочим пайплайном Scheduler |
-| `get_stats()` | Словарь метрик | Сохранённый legacy-интерфейс статистики, читает состояние переданного Scheduler |
+| `get_stats()` | Словарь метрик или `None` | Сохранённый legacy-интерфейс статистики, читает состояние переданного Scheduler |
 | `get_tbs_bits(mcs, rb)` | Целое число бит | Функция уровня модуля AMC, а не метод экземпляра; используется TransportBlock |
 
 `mcs_policy=None` означает `LegacyWbMcsPolicy()`. Пользовательская политика реализует тот же метод; наследование от Protocol не обязательно. Текущий `select_mcs()` проверяет результат политики, но не заменяет её собственную проверку входного контекста.
@@ -151,14 +153,15 @@ TBS всего назначения нельзя получать суммиро
 
 ### Связь с TransportBlock
 
-`DlBufferProcessor` вызывает `select_mcs_and_tbs()` и создаёт `TbPlan` на итоговые PRB. После извлечения полезной нагрузки `TbPlan.build()` создаёт `TransportBlock`. Конструктор вычисляет `tbs` через ту же функцию таблицы, а `build()` сверяет результат с планом. Повторного выбора MCS при этом нет. Правила снимка сегментов и совместимость конструктора описаны в [спецификации TB](SPEC-FEAT-TB-002.md).
+`DlBufferProcessor` вызывает `get_tbs_bits(mcs, len(prbs))` и создаёт `TbPlan` на итоговые PRB. После извлечения полезной нагрузки `TbPlan.build()` создаёт `TransportBlock`. Конструктор вычисляет `tbs` через ту же функцию таблицы, а `build()` сверяет результат с планом. Повторного выбора MCS при этом нет. Правила снимка сегментов и совместимость конструктора описаны в [спецификации TB](SPEC-FEAT-TB-002.md).
 
 ## 7. Работа с планировщиком
 
 | Этап | Контракт | Потребитель |
 |---|---|---|
+| Выбор MCS для активного окна | `select_mcs(context)` | Scheduler |
 | Оценка PDSCH и распределение ресурсов | `AmcView.bits_per_rb()` делегирует `GET_BITS_PER_RB()` | Prefilter и allocator |
-| Подготовка к извлечению | `select_mcs_and_tbs(McsSelectionInput)` | DlBufferProcessor |
+| Подготовка к извлечению | `get_tbs_bits(mcs, len(prbs))` | DlBufferProcessor |
 | Сбор метрик | `scheduler.amc.get_stats()` | StatsManager |
 
 При `scheduler.amc = value` экземпляр `AdaptiveModulationAndCoding`, созданный без Scheduler, привязывается к текущему планировщику. Если он уже привязан к другому Scheduler, setter выбрасывает `ValueError` до замены. Setter создаёт один `LegacyAmcView` и присваивает его `_amc_view` и `amc_view`. Ссылка `DlBufferProcessor.amc` также обновляется. Тестовые подмены должны предоставлять методы, которые вызывают используемые ими пути.
@@ -169,7 +172,7 @@ FD-алгоритмы могут использовать SB-CQI при назн
 
 `get_stats()` остаётся методом AMC. Он читает у переданного Scheduler `_last_users`, `_last_allocation`, `cqi_map`, а у UE — `current_dl_throughput`, `last_transmitted_bits` и при наличии `SINR`. Выделенные PRB берутся из последнего allocation. Ёмкость берётся из суммы TBS планов `last_dl_batch`, если TTI совпадает с `_last_tti`. При отсутствии актуального batch используется `_last_ue_capacity_bits`, затем оценка по WB-CQI. В batch учитываются планы с нулевым payload.
 
-Известные потребители в `SIMULATION_MANAGER.py`: `StatsManager.collect()` и вывод показателей в `SimulationManager.start_simulation()`. Оба используют `scheduler.amc.get_stats()`.
+До успешного возврата результата `schedule()` начатый TTI не имеет готового снимка. Если обработка прервана, `get_stats()` возвращает `None`. В `STATS_MANAGER.py` коллектор `LegacyAmcCollector` пропускает агрегаты и детализацию AMC. Успешный пустой TTI даёт ноль переданных бит. Отклонённый повтор TTI сохраняет предыдущий снимок.
 
 | Ключ | Смысл и единицы |
 |---|---|
@@ -185,7 +188,7 @@ FD-алгоритмы могут использовать SB-CQI при назн
 | `ue_sinr` | UE ID → SINR при наличии поля |
 | `ue_rb_allocated` | UE ID → число выделенных PRB |
 
-Без Scheduler и до первого завершённого TTI действуют нулевые агрегаты и пустые карты. UE с идентификатором 0 учитывается. При отсутствии записи CQI ноль участвует в среднем, отдельная запись в `ue_cqi` не добавляется.
+Без Scheduler и до первого начатого TTI действуют нулевые агрегаты и пустые карты. UE с идентификатором 0 учитывается. При отсутствии записи CQI ноль участвует в среднем, отдельная запись в `ue_cqi` не добавляется.
 
 Для отделения статистики потребуется согласовать источник снимка для StatsManager, сохранив вызов `scheduler.amc.get_stats()`.
 
@@ -280,7 +283,8 @@ classDiagram
 
     Scheduler --> AdaptiveModulationAndCoding : создаёт
     Scheduler --> DlBufferProcessor : вызывает после PDSCH
-    DlBufferProcessor --> AdaptiveModulationAndCoding : выбирает MCS и TBS
+    Scheduler --> AdaptiveModulationAndCoding : выбирает MCS до ранжирования
+    DlBufferProcessor --> AmcTbsFunction : рассчитывает TBS
     DlBufferProcessor --> TransportBlock : формирует через TbPlan
     Scheduler --> LegacyAmcView : использует
     LegacyAmcView --> AdaptiveModulationAndCoding : делегирует

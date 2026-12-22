@@ -9,8 +9,8 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol, Sequence
 
-from AMC import AdaptiveModulationAndCoding, McsSelectionInput, is_integer
-from GLOBALS import bytes_to_bits
+from AMC import AdaptiveModulationAndCoding, McsSelectionInput, get_tbs_bits, is_valid_cqi
+from GLOBALS import bytes_to_bits, is_integer
 from TRAFFIC_MODEL import Packet
 from TRANSPORT_BLOCK import PacketSnapshot, TbPlan, TransportBlock
 
@@ -18,8 +18,10 @@ from TRANSPORT_BLOCK import PacketSnapshot, TbPlan, TransportBlock
 class BufferStatusView(Protocol):
     """Поля статуса очереди, которые нужны обработчику и мультиплексору.
 
-    `buffer_size` — объём данных в очереди в байтах. `lcid` определяется
-    для логического канала и равен `None` для Simple Buffer.
+    Attributes:
+        ue_id: Идентификатор владельца очереди.
+        buffer_size: Объём данных в очереди в байтах.
+        lcid: Идентификатор логического канала или None для Simple Buffer.
     """
 
     ue_id: int
@@ -30,8 +32,10 @@ class BufferStatusView(Protocol):
 class GrantView(Protocol):
     """Команда на извлечение данных из очереди одного UE.
 
-    `num_bytes` — максимальный объём извлечения для указанного `lcid`.
-    `SchedulingGrant` удовлетворяет этому протоколу по своим полям.
+    Attributes:
+        ue_id: Получатель данных.
+        num_bytes: Максимальный объём извлечения в байтах.
+        lcid: Идентификатор логического канала или None для Simple Buffer.
     """
 
     ue_id: int
@@ -48,13 +52,36 @@ class BufferAccess(Protocol):
     """
 
     def ue_has_buffer(self, ue_id: int) -> bool:
-        """Проверить, зарегистрирован ли буфер UE, включая пустую очередь."""
+        """Проверить, зарегистрирован ли буфер UE, включая пустую очередь.
+
+        Args:
+            ue_id: Идентификатор UE.
+
+        Returns:
+            True, если буфер зарегистрирован.
+        """
         ...
+
     def get_buffer_status(self, ue_id: int) -> Sequence[BufferStatusView]:
-        """Получить состояния очередей UE для выбора грантов."""
+        """Получить состояния очередей UE для выбора грантов.
+
+        Args:
+            ue_id: Идентификатор UE.
+
+        Returns:
+            Статусы очередей пользователя.
+        """
         ...
+
     def get_packets(self, grants: Sequence[GrantView]) -> tuple[list[Packet], int]:
-        """Списать данные по грантам и вернуть сегменты и число списанных байт."""
+        """Списать данные по грантам и вернуть сегменты и число списанных байт.
+
+        Args:
+            grants: Гранты одного UE.
+
+        Returns:
+            Извлечённые сегменты и их суммарный размер в байтах.
+        """
         ...
 
 
@@ -62,9 +89,11 @@ class BufferAccess(Protocol):
 class UeTransmission:
     """Результат обработки одного UE за TTI.
 
-    План хранит расчётную ёмкость назначения. Готовый транспортный блок
-    появляется при извлечении полезной нагрузки. `has_buffer` показывает,
-    зарегистрирован ли буфер UE, включая случай пустой очереди.
+    Attributes:
+        ue_id: Идентификатор UE.
+        has_buffer: Признак регистрации буфера, включая пустую очередь.
+        plan: План передачи или None для UE без назначения.
+        transport_block: Собранный блок или None при нулевой выдаче.
     """
 
     ue_id: int
@@ -84,6 +113,10 @@ class DlTransmissionBatch:
 
     Ёмкость в битах суммируется по планам. Переданные биты считаются по
     полезной нагрузке готовых блоков и равны нулю для UE без блока.
+
+    Attributes:
+        tti: Обработанный интервал.
+        ue_results: Результаты UE в порядке входного списка.
     """
 
     tti: int
@@ -116,12 +149,12 @@ class BufferProcessingError(RuntimeError):
 class DlBufferProcessor:
     """Исполнить окончательные DL-назначения и собрать отчёт за TTI.
 
-    Обработчик определяет MCS и TBS через AMC, получает гранты от
+    Обработчик рассчитывает TBS по выбранному MCS, получает гранты от
     переданного мультиплексора и проверяет их перед извлечением данных.
     Готовые блоки содержат снимки извлечённых сегментов. Планировщик
     применяет отчёт к статистике UE и QCI.
 
-    Args:
+    Attributes:
         buffers: Менеджер очередей базовой станции.
         amc: Модуль для выбора MCS и расчёта табличного TBS.
         prb_limit: Число частотных PRB в полосе станции. Допустимые
@@ -138,7 +171,14 @@ class DlBufferProcessor:
         prb_limit: int,
         lcid_for_bearer: Callable[[int], int] | None = None,
     ):
-        """Сохранить доступ к очередям, AMC, границу PRB и отображение bearer в LCID."""
+        """Подключить обработчик к очередям БС.
+
+        Args:
+            buffers: Менеджер очередей.
+            amc: Источник политики MCS для автономного вызова.
+            prb_limit: Число PRB в полосе.
+            lcid_for_bearer: Преобразование bearer ID в LCID для Layered Buffer.
+        """
         self.buffers = buffers
         self.amc = amc
         self.prb_limit = prb_limit
@@ -151,6 +191,8 @@ class DlBufferProcessor:
         ue_ids: Sequence[int],
         cqi_by_ue: Mapping[int, McsSelectionInput],
         multiplex: Callable[[int, list[BufferStatusView]], Sequence[GrantView]],
+        *,
+        mcs_by_ue: Mapping[int, int] | None = None,
     ) -> DlTransmissionBatch:
         """Обработать назначения текущего TTI и вернуть результат для каждого UE.
 
@@ -160,6 +202,8 @@ class DlBufferProcessor:
         обработки UE повтор шага запрещён даже при ошибке выдачи.
 
         Args:
+            mcs_by_ue: Индексы MCS, выбранные до ранжирования UE. При прямом
+                вызове без карты обработчик использует политику AMC.
             tti: Неотрицательный номер TTI. После начала обработки очередей
                 следующий вызов должен иметь больший номер.
             ue_ids: Уникальные идентификаторы всех UE текущего шага.
@@ -198,7 +242,16 @@ class DlBufferProcessor:
             if len(prbs) and not is_integer(context.wb_cqi):
                 raise ValueError("WB-CQI должен быть целым числом")
             if len(prbs) and context.wb_cqi != 0:
-                mcs, tbs_bits = self.amc.select_mcs_and_tbs(context)
+                if not is_valid_cqi(context.wb_cqi):
+                    raise ValueError("Для новой DL-передачи требуется WB-CQI от 1 до 15")
+                if mcs_by_ue is None:
+                    # Совместимость с прямыми вызовами без Scheduler.
+                    mcs = self.amc.select_mcs(context)
+                elif ue_id in mcs_by_ue:
+                    mcs = mcs_by_ue[ue_id]
+                else:
+                    raise ValueError(f"UE {ue_id}: MCS не выбран до назначения PRB")
+                tbs_bits = get_tbs_bits(mcs, len(prbs))
                 plans[int(ue_id)] = TbPlan(tti, int(ue_id), tuple(map(int, prbs)), mcs, tbs_bits)
 
         # После начала извлечения текущий TTI нельзя повторить на тех же очередях.
@@ -218,6 +271,17 @@ class DlBufferProcessor:
 
         Суммарный грант ограничен бюджетом плана, каждый извлечённый сегмент
         сопоставляется с очередью, а фактический объём сверяется по LCID.
+
+        Args:
+            ue_id: Идентификатор UE.
+            plan: План TB или None при отсутствии назначения.
+            multiplex: Функция распределения бюджета по очередям UE.
+
+        Returns:
+            UeTransmission: План и результат фактической выдачи.
+
+        Raises:
+            ValueError: Статусы, гранты или переданные сегменты некорректны.
         При отсутствии извлечённых данных возвращается результат без TB.
         """
         has_buffer = self.buffers.ue_has_buffer(ue_id)

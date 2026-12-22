@@ -4,13 +4,26 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 import AMC
-from GLOBALS import BITS_PER_BYTE
+from GLOBALS import BITS_PER_BYTE, is_integer
 from TRAFFIC_MODEL import Packet, QCI
 
 
 @dataclass(frozen=True)
 class PacketSnapshot:
-    """Неизменяемые метаданные пакета или сегмента после списания из очереди."""
+    """Неизменяемые метаданные пакета или сегмента после списания из очереди.
+
+    Attributes:
+        size: Размер сегмента в байтах.
+        ue_id: Получатель сегмента.
+        creation_time: Время создания исходного пакета.
+        qci: Класс обслуживания.
+        priority: Приоритет пакета.
+        ttl_ms: Срок жизни пакета в миллисекундах.
+        deadline: Предельное время доставки, если задано.
+        is_fragment: Признак фрагментации.
+        bearer_id: Идентификатор bearer.
+        lcid: Канал выдачи или None для Simple Buffer.
+    """
 
     size: int
     ue_id: int
@@ -25,7 +38,15 @@ class PacketSnapshot:
 
     @classmethod
     def from_packet(cls, packet: Packet, lcid: int | None) -> "PacketSnapshot":
-        """Скопировать поля Packet и записать LCID очереди выдачи."""
+        """Скопировать поля Packet и записать LCID очереди выдачи.
+
+        Args:
+            packet: Извлечённый пакет или сегмент.
+            lcid: Канал выдачи или None для Simple Buffer.
+
+        Returns:
+            PacketSnapshot: Независимый снимок сегмента.
+        """
         return cls(**packet.to_dict(), lcid=lcid)
 
 
@@ -37,6 +58,19 @@ class TransportBlock:
     Совместимый конструктор без метаданных TTI сохраняет переданную
     последовательность как есть. ndi, rv и harq_id зарезервированы
     для интеграции HARQ.
+
+    Attributes:
+        ue_id: Получатель блока.
+        tbs: Табличный размер блока в битах.
+        mcs: Индекс схемы модуляции и кодирования.
+        rb: Количество назначенных PRB.
+        buffer: Последовательность пакетов или снимков сегментов.
+        ndi: Индикатор новых данных.
+        rv: Версия избыточности.
+        harq_id: Идентификатор процесса HARQ.
+        tti: Номер интервала передачи, если задан.
+        prb_indices: Частотные индексы PRB.
+        overhead_bytes: Размер служебных данных в байтах.
     """
 
     ue_id: int
@@ -58,10 +92,14 @@ class TransportBlock:
         Для расширенного вызова проверяются уникальность и число переданных
         индексов PRB, размеры и получатели сегментов, а
         также вместимость блока.
+
+        Raises:
+            ValueError: Некорректное назначение, отрицательный overhead,
+                недопустимый сегмент или превышение размера TB.
         """
         tbs = AMC.get_tbs_bits(self.mcs, self.rb)
         object.__setattr__(self, "tbs", tbs)
-        if not AMC.is_integer(self.overhead_bytes) or self.overhead_bytes < 0:
+        if not is_integer(self.overhead_bytes) or self.overhead_bytes < 0:
             raise ValueError("Overhead должен быть неотрицательным целым числом байт")
         object.__setattr__(self, "overhead_bytes", int(self.overhead_bytes))
         # Совместимый вызов без метаданных TTI допускает переданный список пакетов.
@@ -72,7 +110,7 @@ class TransportBlock:
         ):
             raise ValueError("Список PRB должен содержать rb уникальных индексов")
         if any(
-            not AMC.is_integer(packet.size) or packet.size <= 0 or packet.ue_id != self.ue_id
+            not is_integer(packet.size) or packet.size <= 0 or packet.ue_id != self.ue_id
             for packet in self.buffer
         ):
             raise ValueError("Некорректный размер или получатель пакета TB")
@@ -97,7 +135,15 @@ class TransportBlock:
 
 @dataclass(frozen=True)
 class TbPlan:
-    """Снимок назначения и бюджета TB, подготовленный до списания очередей."""
+    """Снимок назначения и бюджета TB до списания данных.
+
+    Attributes:
+        tti: Номер интервала передачи.
+        ue_id: Получатель блока.
+        prb_indices: Индексы фактически назначенных PRB.
+        mcs: Индекс MCS, выбранный для UE.
+        tbs_bits: Вместимость блока в битах.
+    """
 
     tti: int
     ue_id: int
@@ -111,7 +157,17 @@ class TbPlan:
         return self.tbs_bits // BITS_PER_BYTE
 
     def build(self, packets: tuple[PacketSnapshot, ...]) -> TransportBlock:
-        """Собрать TB из снимков и сверить рассчитанный TBS с TBS плана."""
+        """Собрать TB из снимков и сверить рассчитанный TBS с TBS плана.
+
+        Args:
+            packets: Снимки сегментов одного UE.
+
+        Returns:
+            TransportBlock: Блок с параметрами назначения и полезной нагрузкой.
+
+        Raises:
+            ValueError: Параметры блока некорректны или TBS расходится с планом.
+        """
         block = TransportBlock(
             self.ue_id,
             self.mcs,

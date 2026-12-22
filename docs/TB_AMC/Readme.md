@@ -5,11 +5,11 @@
 
 ## 1. Как проходит TTI
 
-Scheduler оценивает потребность UE в ресурсах через `GET_BITS_PER_RB()`, выделяет PDCCH и PDSCH, затем передаёт готовые назначения в `DlBufferProcessor`. Тот получает от AMC MCS и табличный TBS, раздаёт байтовый бюджет между очередями через существующий callback Scheduler и передаёт проверенные гранты в BufferManager. После выдачи данных обработчик создаёт TB со снимком сегментов. Scheduler обновляет throughput UE и QCI, а `StatsManager` читает итоговые метрики через `scheduler.amc.get_stats()`.
+Scheduler выбирает MCS каждого UE активного окна до ранжирования, оценивает потребность UE в ресурсах через `GET_BITS_PER_RB()`, выделяет PDCCH и PDSCH, затем передаёт готовые назначения в `DlBufferProcessor`. Обработчик получает табличный TBS по выбранному MCS и числу назначенных PRB, раздаёт байтовый бюджет между очередями через существующий callback Scheduler и передаёт проверенные гранты в BufferManager. После выдачи данных обработчик создаёт TB со снимком сегментов. Scheduler обновляет throughput UE и QCI, а `StatsManager` читает итоговые метрики через `scheduler.amc.get_stats()`.
 
 | Компонент | Основной контракт |
 |---|---|
-| [AMC.py](../../PyScheduler/AMC.py) | `GET_BITS_PER_RB()` для формульной оценки, `select_mcs_and_tbs()` для окончательного назначения, `get_stats()` для совместимого отчёта |
+| [AMC.py](../../PyScheduler/AMC.py) | `GET_BITS_PER_RB()` для формульной оценки, `select_mcs()` до ранжирования, `get_tbs_bits()` после назначения, `get_stats()` для совместимого отчёта |
 | [DL_BUFFER_PROCESSOR.py](../../PyScheduler/DL_BUFFER_PROCESSOR.py) | `process_tti()` валидирует назначения и гранты, списывает данные через BufferManager и возвращает отчёт за TTI |
 | [TRANSPORT_BLOCK.py](../../PyScheduler/TRANSPORT_BLOCK.py) | `TbPlan` задаёт бюджет, `PacketSnapshot` фиксирует сегменты, `TransportBlock` хранит TBS и полезную нагрузку |
 | [SCHEDULER.py](../../PyScheduler/SCHEDULER.py) | `_process_buffers()` передаёт LC-политику, применяет результат к UE/QCI и сохраняет `last_dl_batch` |
