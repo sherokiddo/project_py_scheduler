@@ -517,13 +517,15 @@ class SimulationAPI(ISimulationAPI):
         runner = self._runner_factory()
         file_prefix = runner.run(spec)
 
-        # Пути отражают реальное наличие файлов: детальный CSV появляется
-        # только при уровне FULL, при stats.enabled=False файлов нет вовсе.
-        csv_path = f"{file_prefix}.csv"
-        detailed_csv_path = f"{file_prefix}_detailed.csv"
-
-        csv_path = csv_path if Path(csv_path).exists() else None
-        detailed_csv_path = detailed_csv_path if Path(detailed_csv_path).exists() else None
+        # При выключенной статистике файлы не пишутся вовсе. Проверять диск
+        # нельзя: иначе прочитается чужой CSV от прошлого прогона с тем же
+        # префиксом и вернутся неверные метрики.
+        if not spec.stats.enabled:
+            csv_path = None
+            detailed_csv_path = None
+        else:
+            csv_path = _existing(f"{file_prefix}.csv")
+            detailed_csv_path = _existing(f"{file_prefix}_detailed.csv")
 
         metrics = _parse_stats_files(csv_path)
 
@@ -656,6 +658,11 @@ class SimulationAPI(ISimulationAPI):
 # ==============================================================================
 # 5. ПАРСИНГ ФАЙЛОВ
 # ==============================================================================
+
+def _existing(path: str) -> Optional[str]:
+    """Вернуть путь, если файл существует, иначе None."""
+    return path if Path(path).exists() else None
+
 
 # Соответствие полей SimulationResult колонкам CSV StatsManager.
 _RESULT_COLUMNS: Dict[str, str] = {
