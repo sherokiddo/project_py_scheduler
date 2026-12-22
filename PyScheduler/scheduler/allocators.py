@@ -314,7 +314,7 @@ class FDProportionalFairAllocator(FDPerRBGAllocator):
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD-PF per-RBG selection"
     _log_tag: str = "FDxProportionalFair"
-    _balance_equal_metrics = True
+    _balance_equal_metrics = False
     __slots__ = ()
 
     def _score_candidate(
