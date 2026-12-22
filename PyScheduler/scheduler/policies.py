@@ -9,6 +9,8 @@ from .contracts import SchedulingGrant
 class QosMultiplexingPolicy:
     """Выдать гранты по приоритету QCI в пределах бюджета UE и потока."""
 
+    requires_layered_buffer = True
+
     def multiplex(self, tti, ue_id, tb_size, buffer_status_list, flow_budget_bits, views):
         grants = []
         remaining = {}

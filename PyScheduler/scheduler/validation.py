@@ -5,6 +5,7 @@ from dataclasses import replace
 from numbers import Integral
 
 import GLOBALS
+from AMC import get_tbs_bits
 
 from .contracts import (
     AllocationProposal,
@@ -26,8 +27,8 @@ def _is_index(value):
 
 class _RollbackError(RuntimeError):
     def __init__(self, tti, acquired):
-        self.acquired = acquired
-        super().__init__(f"TTI {tti} incomplete rollback, reserved PRBs: {acquired}")
+        self.acquired = {uid: set(blocks) for uid, blocks in acquired.items() if blocks}
+        super().__init__(f"TTI {tti} incomplete rollback, reserved PRBs: {self.acquired}")
 
 
 class _AllocationGridView(LegacyGridView):
@@ -48,7 +49,8 @@ class _AllocationGridView(LegacyGridView):
 
     def allocate_rbg(self, tti, rbg_idx, ue_id):
         if (
-            tti != self.tti
+            not _is_index(tti)
+            or tti != self.tti
             or not _is_index(ue_id)
             or ue_id not in self.granted
             or not _is_index(rbg_idx)
@@ -61,11 +63,26 @@ class _AllocationGridView(LegacyGridView):
         group = self.rbg_indices(rbg_idx)
         if not group or not self.free.issuperset(group):
             return False
-        if not super().allocate_rbg(tti, rbg_idx, ue_id):
+        try:
+            allocated = super().allocate_rbg(tti, rbg_idx, ue_id)
+        except Exception:
+            self._track_failed_reservation(ue_id, group)
+            raise
+        if not allocated:
+            if self._track_failed_reservation(ue_id, group):
+                raise RuntimeError("Grid rejected RBG but did not release all PRBs")
             return False
         self.free.difference_update(group)
         self.acquired.setdefault(ue_id, set()).update(group)
         return True
+
+    def _track_failed_reservation(self, uid, group):
+        """Запомнить частично занятую группу, которая была свободна до вызова."""
+        remaining = set(group).difference(super().snapshot_free(self.tti))
+        if remaining:
+            self.free.difference_update(remaining)
+            self.acquired.setdefault(uid, set()).update(remaining)
+        return remaining
 
     def release_user(self, uid):
         """Освободить все выданные UE RBG; при частичном сбое завершить очистку."""
@@ -75,15 +92,19 @@ class _AllocationGridView(LegacyGridView):
         for i in sorted({rb // self.rbg_size() for rb in blocks}):
             try:
                 released = self._grid.RELEASE_RBG(self.tti, i)
+                if not released:
+                    logging.getLogger(__name__).warning(
+                        "TTI %s UE %s grid declined release of RBG %s", self.tti, uid, i
+                    )
             except Exception:
                 logging.getLogger(__name__).exception(
                     "TTI %s UE %s failed to release RBG %s", self.tti, uid, i
                 )
-                continue
-            if released:
-                group = self.rbg_indices(i)
-                blocks.difference_update(group)
-                self.free.update(group)
+            # Даже после исключения часть PRB могла освободиться.
+            group = set(self.rbg_indices(i))
+            freed = group.intersection(super().snapshot_free(self.tti))
+            blocks.difference_update(freed)
+            self.free.update(freed)
         if blocks:
             logging.getLogger(__name__).error(
                 "TTI %s UE %s still holds PRBs %s", self.tti, uid, blocks
@@ -139,6 +160,7 @@ def _validated_grants(policy, uid, tb_size, statuses, flows, views):
     if None in channels and len(grants) != 1:
         return []
     checked = []
+    seen_lcids = set()
     for grant in grants:
         if (
             not isinstance(grant, SchedulingGrant)
@@ -146,6 +168,7 @@ def _validated_grants(policy, uid, tb_size, statuses, flows, views):
             or grant.ue_id != uid
             or (grant.lcid is not None and not _is_index(grant.lcid))
             or grant.lcid not in channels
+            or grant.lcid in seen_lcids
             or not _is_index(grant.num_bytes)
         ):
             return []
@@ -159,7 +182,12 @@ def _validated_grants(policy, uid, tb_size, statuses, flows, views):
             if left < 0:
                 return []
             budgets[key] = left
-        checked.append(replace(grant, num_bytes=size))
+        seen_lcids.add(grant.lcid)
+        try:
+            checked.append(replace(grant, ue_id=int(grant.ue_id), num_bytes=size,
+                                   lcid=None if grant.lcid is None else int(grant.lcid)))
+        except (TypeError, ValueError):
+            return []
     return checked
 
 
@@ -179,7 +207,7 @@ def _checked_blocks(uid, indices, grid):
         return None
     if any(not _is_index(rb) or rb >= grid.rb_per_slot for rb in indices):
         return None
-    blocks = set(indices)
+    blocks = {int(rb) for rb in indices}
     return blocks if len(blocks) == len(indices) else None
 
 
@@ -202,7 +230,7 @@ def _validate_proposal(raw, eligible, grid):
     if not taken:
         raise _InvalidAllocationError("empty proposal")
     return AllocationResult(
-        {uid: list(raw.ue_prbs.get(uid, ())) for uid in eligible}, {}, raw.flow_budget_bits
+        {uid: [int(rb) for rb in raw.ue_prbs.get(uid, ())] for uid in eligible}, {}, raw.flow_budget_bits
     )
 
 
@@ -221,7 +249,7 @@ def _validate_pair(raw, eligible, grid, invalid):
             invalid.add(uid)
             allocation[uid] = []
         else:
-            allocation[uid] = indices.copy()
+            allocation[uid] = [int(rb) for rb in indices]
     caps = raw.ue_capacity_bits
     if caps is not None:
         _check_owners(caps, eligible)
@@ -248,7 +276,7 @@ def _flow_totals(raw, grid, views, multiplexing):
     return totals
 
 
-def _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid):
+def _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid, mcs_by_ue=None):
     caps = result.ue_capacity_bits
     if caps is None:
         if not subband and multiplexing is None:
@@ -270,8 +298,13 @@ def _validate_budgets(result, totals, grid, views, multiplexing, subband, invali
             invalid.add(uid)
             continue
         if multiplexing is not None:
+            if mcs_by_ue is not None and uid not in mcs_by_ue:
+                invalid.add(uid)
+                continue
+            tb_bits = (min(limit, get_tbs_bits(mcs_by_ue[uid], len(indices)))
+                       if mcs_by_ue is not None else limit)
             grants = _validated_grants(
-                multiplexing, uid, GLOBALS.bits_to_bytes(limit),
+                multiplexing, uid, GLOBALS.bits_to_bytes(tb_bits),
                 views.buffers.get_status(uid), result.flow_budget_bits, views,
             )
             if grants:
@@ -280,7 +313,8 @@ def _validate_budgets(result, totals, grid, views, multiplexing, subband, invali
                 invalid.add(uid)
 
 
-def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, subband=True):
+def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing,
+                         subband=True, mcs_by_ue=None):
     """Вернуть проверенную копию, не изменяя исходный результат и сетку."""
     invalid = set()
     try:
@@ -291,7 +325,7 @@ def _validate_allocation(raw, eligible, grid, views, *, proposal, multiplexing, 
         else:
             result = _validate_pair(raw, eligible, grid, invalid)
         totals = _flow_totals(raw, grid, views, multiplexing) if result.flow_budget_bits is not None else {}
-        _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid)
+        _validate_budgets(result, totals, grid, views, multiplexing, subband, invalid, mcs_by_ue)
         if proposal and invalid:
             raise _InvalidAllocationError("inconsistent proposal")
     except _InvalidAllocationError as exc:

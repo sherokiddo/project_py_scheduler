@@ -535,6 +535,8 @@ class ResourceAllocator(ABC):
 
     channel_awareness: Tuple[str, ...] = ("WB",)
     uses_rr_state: bool = False
+    requires_multiplexing: bool = False
+    requires_layered_buffer: bool = False
     prefilter_strategy: Optional[ResourcePrefilter] = None
 
     def prefilter(

@@ -3,12 +3,13 @@
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import GLOBALS
-from AMC import AdaptiveModulationAndCoding
+from AMC import AdaptiveModulationAndCoding, McsSelectionInput
 from AMC import is_valid_cqi as _is_valid_cqi
 from BS_MODULE import BaseStation
+from DL_BUFFER_PROCESSOR import DlBufferProcessor
 
 from .contracts import (
     AllocationResult,
@@ -38,6 +39,18 @@ from .validation import (
     _validate_allocation,
     _validated_grants,
 )
+
+
+def default_lcid_for_bearer(bearer_id: int) -> int:
+    """Сопоставить DRB и LCID по принятому в проекте смещению для SRB.
+
+    Args:
+        bearer_id (int): Идентификатор DRB.
+
+    Returns:
+        int: Идентификатор логического канала.
+    """
+    return bearer_id + GLOBALS.SRB_LCID_OFFSET
 
 
 @dataclass(slots=True)
@@ -83,6 +96,8 @@ class SchedulerInterface:
         window_size: Максимальное число UE в окне
         verbose: Отладочный вывод для всех этапов планирования (default: False)
     """
+
+    requires_layered_buffer = False
 
     @classmethod
     def _descriptor(cls) -> Tuple:
@@ -139,6 +154,25 @@ class SchedulerInterface:
         """Вернуть имена алгоритмов в порядке регистрации."""
         return list(SCHEDULER_REGISTRY)
 
+    @staticmethod
+    def algorithm_requires_layered_buffer(algorithm: str) -> bool:
+        """Узнать требования зарегистрированной стратегии без её создания."""
+        if algorithm not in SCHEDULER_REGISTRY:
+            raise ValueError(f"Unknown algorithm '{algorithm}'")
+        descriptor = SCHEDULER_REGISTRY[algorithm]
+        if descriptor[0] == "legacy":
+            components = descriptor[1:]
+        elif descriptor[0] == "pair":
+            components = descriptor[1:]
+            scheduler_cls = _SCHEDULER_CLASSES.get(algorithm)
+            if scheduler_cls is not None and scheduler_cls._descriptor() == descriptor:
+                components = (*components, scheduler_cls)
+        elif descriptor[0] == "custom":
+            components = descriptor[1:]
+        else:
+            raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
+        return any(getattr(component, "requires_layered_buffer", False) for component in components)
+
     @property
     def amc(self) -> AdaptiveModulationAndCoding:
         return self._amc
@@ -159,6 +193,8 @@ class SchedulerInterface:
         self._amc = value
         self._amc_view = LegacyAmcView(value)
         self.amc_view = self._amc_view
+        if hasattr(self, "_dl_processor"):
+            self._dl_processor.amc = value
 
     def __init__(self, lte_grid, bs,
                  max_dl_ue_tti=None,
@@ -169,6 +205,7 @@ class SchedulerInterface:
                  enable_window=True,
                  verbose=False,
                  *,
+                 lcid_for_bearer: Callable[[int], int] = default_lcid_for_bearer,
                  ranker: Optional["UserRanker"] = None,
                  allocator: Optional["ResourceAllocator"] = None,
                  multiplexing: Optional["MultiplexingPolicy"] = None,
@@ -202,6 +239,13 @@ class SchedulerInterface:
         self._allocator = allocator
         self._has_rr_state = bool(getattr(allocator, "uses_rr_state", False))
         self._active_views = None
+        self._tti_binding = None
+        self._bound_bs = bs
+        self._requires_layered_buffer = any(
+            getattr(component, "requires_layered_buffer", False)
+            for component in (type(self), ranker, allocator, multiplexing, custom_policy)
+        )
+        self._check_buffer_mode(bs)
 
         self.lte_grid = lte_grid
         self.lte_grid.SET_BS(bs)
@@ -220,6 +264,8 @@ class SchedulerInterface:
         self._last_allocated_rb_count = 0
         self._last_active_ue_count = 0
         self._last_tti = -1
+        self._last_completed_tti = -1
+        self._mcs_by_ue: Dict[int, int] = {}
         self._last_allocation = None
         self._last_users = None
         self._last_priority_list = []
@@ -236,6 +282,16 @@ class SchedulerInterface:
         self.last_ue_transmitted_bits = {}
         self._last_allocation_result = None
         self._last_ue_capacity_bits: Dict[int, int] = {}
+        self.last_dl_batch = None
+        self._last_served_lcid: Dict[int, int] = {}
+        self._lcid_for_bearer = lcid_for_bearer
+        buffers = bs.buffer_manager
+        self._dl_processor = DlBufferProcessor(
+            buffers,
+            self.amc,
+            prb_limit=lte_grid.rb_per_slot,
+            lcid_for_bearer=None if bs.use_simple_buffer else self._lcid_for_bearer,
+        )
 
         self.cqi_map: Dict[int, CQIMap] = {}
         self.wb_cqi_upd_interval = 1
@@ -295,9 +351,29 @@ class SchedulerInterface:
         else:
             self._legacy_prefilter = value
 
+    def _check_buffer_mode(self, bs):
+        if self._requires_layered_buffer and bs.use_simple_buffer:
+            raise ValueError("This scheduler requires LayeredBufferManager")
+
+    def _current_buffers(self):
+        binding = getattr(self, "_tti_binding", None)
+        return binding[1] if binding is not None else self.lte_grid.bs.buffer_manager
+
+    def _uses_simple_buffer(self):
+        binding = getattr(self, "_tti_binding", None)
+        return binding[2] if binding is not None else self.lte_grid.bs.use_simple_buffer
+
+    def _assert_tti_binding(self):
+        if self._tti_binding is None:
+            return
+        bs, buffers, simple = self._tti_binding
+        current_bs = self.lte_grid.bs
+        if current_bs is not bs or current_bs.buffer_manager is not buffers or current_bs.use_simple_buffer != simple:
+            raise RuntimeError("BaseStation binding may change only between TTIs")
+
     def _make_views(self, tti: int, users: List[Dict]) -> "SchedulingViews":
         """Собрать представления текущего TTI с актуальными AMC и буферами БС."""
-        buffers = self.lte_grid.bs.buffer_manager
+        buffers = self._current_buffers()
         ues = {user["UE_ID"]: user["ue"] for user in users if user.get("ue") is not None}
         return SchedulingViews(
             tti=tti,
@@ -312,26 +388,85 @@ class SchedulerInterface:
         )
 
     def schedule(self, tti: int, users: List[Dict]) -> Dict:
-        """
-        Основной оркестратор этапов планирования ресурсов
-        Этапы:
-        0. Обновление CQI по интервалу
-        1. Фильтрация UE с данными и валидным CQI
-        2. Выбор до window_size UE и ротация очереди
-        3. Priority calculation - расчет приоритетов
-        4. PList formation - выбор Priority UE
-        5. PDCCH allocation - выделение управляющих ресурсов
-        6. PDSCH allocation - распределение RBG
-        7. Buffer processing - обработка буферов
-        8. Result formation - формирование результата и статс
+        """Распределить DL-ресурсы и обработать очереди за один TTI.
 
-        3, 6 реализуются в конкретных планировщиках
+        Номер TTI должен быть неотрицательным целым числом и строго возрастать.
+        Повторный или более ранний TTI вызывает ValueError до сброса отчёта
+        и изменения CCE. При смене менеджера очередей обработчик получает
+        актуальные очереди и отображение LCID до отбора UE.
+
+        Для каждого UE активного окна AMC выбирает MCS до ранжирования.
+        После расчёта приоритетов и назначения PDCCH и PDSCH
+        метод вызывает _process_buffers() и обновляет статистику. Если
+        назначений нет, _complete_empty_dl_tti() учитывает нулевую передачу.
+
+        Args:
+            tti (int): Номер нового интервала планирования.
+            users (List[Dict]): Состояния UE и их отчёты CQI.
+
+        Returns:
+            Dict: Назначения, статистика, bitmap, pdcch_stats и кортеж
+            transport_blocks. При отсутствии данных кортеж пуст.
+
+        Raises:
+            ValueError: Номер TTI недопустим или уже использован.
+            BufferProcessingError: Ошибка обработки очередей UE.
         """
-        t_sch_start = time.perf_counter()
+        if self._tti_binding is not None:
+            raise RuntimeError("schedule() is not reentrant")
+        if not GLOBALS.is_integer(tti) or tti < 0:
+            raise ValueError("TTI должен быть неотрицательным целым числом")
+        tti = int(tti)
+        if tti <= self._last_tti:
+            raise ValueError(f"TTI {tti} уже обработан или был начат")
+
         users = [dict(user) for user in users]
+        for user in users:
+            uid = user["UE_ID"]
+            if not GLOBALS.is_integer(uid) or uid < 0:
+                raise ValueError("UE_ID must be a nonnegative integer")
+            user["UE_ID"] = int(uid)
         if len({user["UE_ID"] for user in users}) != len(users):
             raise ValueError("Duplicate UE_ID in schedule()")
+
+        bs = self.lte_grid.bs
+        self._check_buffer_mode(bs)
+        buffers = bs.buffer_manager
+        simple = bs.use_simple_buffer
+        lcid_for_bearer = None if simple else self._lcid_for_bearer
+        if (bs is not self._bound_bs or buffers is not self._dl_processor.buffers
+                or lcid_for_bearer is not self._dl_processor.lcid_for_bearer):
+            self._bound_bs = bs
+            self._dl_processor.buffers = buffers
+            self._dl_processor.lcid_for_bearer = lcid_for_bearer
+            self._last_served_lcid.clear()
+
+        t_sch_start = time.perf_counter()
         self._last_tti = tti
+        self._tti_binding = (bs, buffers, simple)
+        try:
+            result = self._schedule_tti(tti, users, t_sch_start)
+            self._last_completed_tti = tti
+            return result
+        finally:
+            self._tti_binding = None
+
+    def _schedule_tti(self, tti: int, users: List[Dict], t_sch_start: float) -> Dict:
+        """Выполнить принятый TTI, включая обработку пустых очередей.
+
+        Args:
+            tti: Номер текущего интервала.
+            users: Входные данные UE до копирования.
+            t_sch_start: Момент начала измерения времени планирования.
+
+        Returns:
+            Результат планирования и сформированные транспортные блоки.
+        """
+        self.last_dl_batch = None
+        self.last_ue_transmitted_bits = {}
+        self._last_allocation_result = None
+        self._last_ue_capacity_bits = {}
+        self._mcs_by_ue.clear()
 
         # ЭТАП 0: Preparation and CQI Map Check
         if tti % self.wb_cqi_upd_interval == 0:
@@ -340,7 +475,7 @@ class SchedulerInterface:
         # ЭТАП 1: Eligibility checks
         eligible_ues = self._filter_eligible_ues(tti, users)
         if not eligible_ues:
-            return self._empty_result()
+            return self._complete_empty_dl_tti(users)
 
         # ЭТАП 2: Active window update
         self._update_active_window(eligible_ues)
@@ -348,7 +483,17 @@ class SchedulerInterface:
         # ЭТАП 2.5: Window filtering
         windowed_ues = self.filter_by_window(eligible_ues)
         if not windowed_ues:
-            return self._empty_result()
+            return self._complete_empty_dl_tti(users)
+
+        # Выбор MCS для текущего окна до ранжирования и выдачи ресурсов.
+        for user in windowed_ues:
+            ue_id = user["UE_ID"]
+            context = McsSelectionInput(
+                wb_cqi=self._get_wb_cqi(ue_id),
+                sb_cqi=tuple(self._get_sb_cqi(ue_id)),
+            )
+            self._mcs_by_ue[ue_id] = self.amc.select_mcs(context)
+            user["mcs"] = self._mcs_by_ue[ue_id]
 
         # ЭТАП 3: Priority calculation
         if self._ranker is not None:
@@ -382,7 +527,7 @@ class SchedulerInterface:
         priority_sort_time_us = (t_sort_end - t_sort_start) * 1_000_000
 
         if not priority_list:
-            return self._empty_result()
+            return self._complete_empty_dl_tti(users)
 
         # Этап 4.5: предфильтрация по стратегии аллокатора
         priority_list_filtered = self._apply_pdsch_estimation(priority_list, tti)
@@ -405,7 +550,7 @@ class SchedulerInterface:
         )
         if not ues_with_pdcch:
             self._on_pdcch_blocked_all(len(windowed_ues))
-            return self._empty_result(preserve_pdcch_blocked=True)
+            return self._complete_empty_dl_tti(users, preserve_pdcch_blocked=True)
 
         # ЭТАП 6: PDSCH allocation
         self._last_ue_capacity_bits = {}
@@ -414,6 +559,9 @@ class SchedulerInterface:
             allocation = self._allocate_pdsch(tti, ues_with_pdcch, eligible_ues)
         except _RollbackError as exc:
             self._release_unused_cce(ues_with_pdcch, exc.acquired)
+            raise
+        except Exception:
+            self._release_unused_cce(ues_with_pdcch, {})
             raise
         self._release_unused_cce(ues_with_pdcch, allocation)
 
@@ -534,6 +682,7 @@ class SchedulerInterface:
             cqi = user.get('cqi', 0)
 
             if _is_valid_cqi(cqi):
+                cqi = int(cqi)
                 if ueid not in self.cqi_map:
                     self.cqi_map[ueid] = CQIMap(
                         wb_cqi=cqi,
@@ -550,7 +699,7 @@ class SchedulerInterface:
                 sb_cqi_list = user.get('sbb_cqi')
                 if isinstance(sb_cqi_list, list) and sb_cqi_list:
                     self.cqi_map[ueid].sb_cqi = [
-                        val if _is_valid_cqi(val) else 0 for val in sb_cqi_list
+                        int(val) if _is_valid_cqi(val) else 0 for val in sb_cqi_list
                     ]
                     self.cqi_map[ueid].last_sb_update = tti
                 else:
@@ -578,7 +727,7 @@ class SchedulerInterface:
             user['ue'].current_dl_throughput = 0
 
         eligible = []
-        buffer_manager = self.lte_grid.bs.buffer_manager
+        buffer_manager = self._current_buffers()
 
         for user in users:
             ue_id = user['UE_ID']
@@ -791,10 +940,14 @@ class SchedulerInterface:
 
     def _logical_channel_multiplexing(self, tb_size: int, buffer_status_list: List) -> List[SchedulingGrant]:
         """
-        Мультиплексирование логических каналов  в пределах одного транспортного
+        Мультиплексирование логических каналов в пределах одного транспортного
         блока. В режиме Simple Buffer весь размер транспортного блока выделяется
         единственному буферу UE. В режиме Layered Buffer предполагается
         распределение TB между несколькими логическими каналами.
+
+        Если байтов меньше, чем непустых каналов, каждый выбранный LC
+        получает один байт. Обход продолжается с первого активного LCID
+        после последнего обслуженного у этого UE и переходит к началу списка.
 
         Args:
             tb_size (int): Размер транспортного блока (байты).
@@ -809,7 +962,6 @@ class SchedulerInterface:
         Returns:
             List[SchedulingGrant]: Список грантов, определяющих количество байт,
                 для каждого логического канала UE.
-
         """
         if getattr(self, "_multiplexing", None) is not None:
             if not buffer_status_list:
@@ -823,7 +975,7 @@ class SchedulerInterface:
             )
 
         # Simple buffer mode
-        if self.lte_grid.bs.use_simple_buffer:
+        if self._uses_simple_buffer():
             if len(buffer_status_list) != 1:
                 raise ValueError(
                     "The size of the buffer status list for Simple Buffer "
@@ -844,151 +996,96 @@ class SchedulerInterface:
                 raise ValueError(
                     "The buffer status list must not be empty."
                 )
-
+        
             if not all(status.ue_id == buffer_status_list[0].ue_id for status in buffer_status_list):
                 raise ValueError(
                     "The UE ID in all buffer statuses must be the same"
                 )
-
-            # Просто делим транспортный блок на равные части между всеми активными LC.
-            # Несправедливая стратегия, т.к. LC с малым количеством данных получает такой же
-            # объём транспортного блока, что и LC с большим количеством данных.
-            active_lcs = sum(1 for status in buffer_status_list if status.buffer_size > 0)
-            if active_lcs == 0:
+            
+            active = [status for status in buffer_status_list if status.buffer_size > 0]
+            if not active or tb_size == 0:
                 return []
-            num_bytes_per_lc = tb_size // active_lcs
 
-            grants = []
-            for buffer_status in buffer_status_list:
-                if buffer_status.buffer_size > 0:
-                    grant = SchedulingGrant(
-                        ue_id=buffer_status.ue_id,
-                        num_bytes=num_bytes_per_lc,
-                        lcid=buffer_status.lcid,
-                    )
+            # При нехватке байт продолжаем со следующего LC этого UE.
+            num_bytes_per_lc = tb_size // len(active)
+            if num_bytes_per_lc == 0:
+                ue_id = active[0].ue_id
+                last_lcid = self._last_served_lcid.get(ue_id, -1)
+                # Сначала LCID строго больше последнего, затем начало следующего круга.
+                active.sort(key=lambda status: (status.lcid <= last_lcid, status.lcid))
+                active = active[:tb_size]
+                self._last_served_lcid[ue_id] = active[-1].lcid
+                num_bytes_per_lc = 1
 
-                    grants.append(grant)
-
-            return grants
+            return [
+                SchedulingGrant(ue_id=status.ue_id, num_bytes=num_bytes_per_lc, lcid=status.lcid)
+                for status in active
+            ]
 
     def _process_buffers(self, tti: int, users: List[Dict], allocation: Dict) -> None:
-        """
-        Обработка буферов и обновление throughput статистики.
-        Извлечение пакетов из BS буферов для всех UE на основе allocation.
+        """Обработать очереди по окончательному PDSCH-назначению текущего TTI.
 
-        Для каждого UE:
-        1. Рассчитывает сколько RB было выделено
-        2. Определяет максимальное количество байт для передачи (на основе CQI и RB)
-        3. Извлекает пакеты из BS буфера
-        4. Обновляет DL throughput статистику UE
+        Передаёт DlBufferProcessor снимки CQI и PRB и существующий
+        мультиплексор Scheduler. Обработчик определяет бюджет по табличному
+        TBS, проверяет гранты, извлекает данные и собирает транспортные блоки.
+
+        Из успешного отчёта Scheduler обновляет throughput всех UE и
+        статистику QCI для UE с буфером. Отчёт сохраняется в last_dl_batch.
+        При ошибке извлечения отчёт не сохраняется. Очереди к этому моменту
+        уже могли измениться.
 
         Args:
-            tti: Текущий TTI
-            users: Список всех UE (не только запланированных)
-            allocation: Allocation map (UE_ID -> List[freq_idx])
+            tti (int): Номер текущего интервала.
+            users (List[Dict]): Состояния UE с выбранными до планирования MCS.
+            allocation (Dict): Частотные индексы назначенных PRB по UE.
+
+        Raises:
+            ValueError: Назначение или MCS недопустимы.
+            BufferProcessingError: Ошибка извлечения данных или сборки TB.
         """
-        total_bits_transmitted = 0
-        ues_transmitted = 0
-        time_interval_ms = 1
-        self.last_ue_transmitted_bits = {}
-        buffer_manager = self.lte_grid.bs.buffer_manager
-        qci_tput_tracker = getattr(buffer_manager, "qci_tput_tracker", None)
-
-        for user in users:
-            ue   = user.get('ue')
-            ueid = user.get('UE_ID')
-
-            if ue is None or ueid is None:
-                continue
-
-            allocated_rbs = len(allocation.get(ueid, []))
-
-            if allocated_rbs == 0:
-                ue.UPD_DL_THROUGHPUT_BPS(0, time_interval_ms)
-                self.last_ue_transmitted_bits[ueid] = 0
-
-                if qci_tput_tracker is not None and buffer_manager.ue_has_buffer(ueid):
-                    qci_tput_tracker.update_all_qcis(ueid, {})
-
-                continue
-
-            if not buffer_manager.ue_has_buffer(ueid):
-                self.last_ue_transmitted_bits[ueid] = 0
-            # UE нет в буферах BS — обновить на 0
-                ue.UPD_DL_THROUGHPUT_BPS(0, time_interval_ms)
-                continue
-
-            cqi = self._get_wb_cqi(ueid)
-            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi) if _is_valid_cqi(cqi) else 0
-
-            # Частотный аллокатор передаёт ёмкость выбранных RBG в битах.
-            # Если бюджет не задан, используем прежнюю оценку по WB CQI.
-            max_bits = self._last_ue_capacity_bits.get(ueid, allocated_rbs * bits_per_rb)
-            max_bytes = max_bits // GLOBALS.BITS_PER_BYTE
-
-            if max_bytes <= 0:
-                ue.UPD_DL_THROUGHPUT_BPS(0, time_interval_ms)
-                self.last_ue_transmitted_bits[ueid] = 0
-
-                if qci_tput_tracker is not None and buffer_manager.ue_has_buffer(ueid):
-                    qci_tput_tracker.update_all_qcis(ueid, {})
-
-                continue
-
-            prepared = (
-                self._last_allocation_result.ue_grants
-                if self._last_allocation_result is not None
-                else None
-            )
-            if self._multiplexing is not None and prepared is not None and ueid in prepared:
-                # Стратегия уже отработала до фиксации PRB и состояния ротации.
-                grants = prepared[ueid]
-            else:
-                grants = self._logical_channel_multiplexing(
-                    max_bytes, buffer_manager.get_buffer_status(ueid)
+        self._assert_tti_binding()
+        ue_by_id = {
+            user["UE_ID"]: user["ue"]
+            for user in users
+            if user.get("UE_ID") is not None and user.get("ue") is not None
+        }
+        contexts = {}
+        rbg_size = self.lte_grid.GET_RBG_SIZE()
+        for ue_id, prbs in allocation.items():
+            if prbs:
+                contexts[ue_id] = McsSelectionInput(
+                    wb_cqi=self._get_wb_cqi(ue_id),
+                    sb_cqi=tuple(self._get_sb_cqi(ue_id)),
+                    allocated_prbs=tuple(prbs),
+                    prb_to_subband=tuple((prb, prb // rbg_size) for prb in prbs),
                 )
 
-            try:
-                packets, total_bytes = buffer_manager.get_packets(grants)
+        prepared = (self._last_allocation_result.ue_grants
+                    if self._last_allocation_result is not None else {})
 
-            except Exception as e:
-                if self.verbose:
-                    print(f"[ERROR] TTI {tti} UE {ueid}: Buffer extraction failed - {e}")
-                ue.UPD_DL_THROUGHPUT_BPS(0, time_interval_ms)
-                self.last_ue_transmitted_bits[ueid] = 0
+        def multiplex(tb_size, statuses):
+            if not statuses:
+                return []
+            ue_id = statuses[0].ue_id
+            if self._multiplexing is not None and ue_id in prepared:
+                return prepared[ue_id]
+            return self._logical_channel_multiplexing(tb_size, statuses)
 
-                if qci_tput_tracker is not None and buffer_manager.ue_has_buffer(ueid):
-                    qci_tput_tracker.update_all_qcis(ueid, {})
-
-                continue
-
-            if qci_tput_tracker is not None:
-                bytes_per_qci = {}
-
-                for packet in packets:
-                    bytes_per_qci[packet.qci] = (
-                        bytes_per_qci.get(packet.qci, 0) + packet.size
-                    )
-
-                qci_tput_tracker.update_all_qcis(ueid, bytes_per_qci)
-
-            transmitted_bits = GLOBALS.bytes_to_bits(total_bytes)
-            self.last_ue_transmitted_bits[ueid] = transmitted_bits
-            ue.UPD_DL_THROUGHPUT_BPS(transmitted_bits, time_interval_ms)
-
-            total_bits_transmitted += transmitted_bits
-            if total_bytes > 0:
-                ues_transmitted += 1
-
-            if self.verbose:
-                throughput_kbps = (transmitted_bits * 1000) / (time_interval_ms * 1000)  # Кбит/с
-                print(f"[BUFFER] TTI {tti} UE {ueid}: "
-                      f"RB={allocated_rbs}, CQI={cqi}, bits/RB={bits_per_rb}, "
-                      f"MaxBytes={max_bytes}, Transmitted={total_bytes}B ({transmitted_bits}bits, {throughput_kbps:.1f}Kbps)")
-
-        if self.verbose and (total_bits_transmitted > 0 or ues_transmitted > 0):
-            print(f"[SCHEDULER] TTI {tti}: Buffer processing - "
-                  f"Total {total_bits_transmitted} bits to {ues_transmitted} UE")
+        batch = self._dl_processor.process_tti(
+            tti, tuple(ue_by_id), contexts, multiplex,
+            mcs_by_ue=self._mcs_by_ue,
+        )
+        qci_tracker = getattr(self._current_buffers(), "qci_tput_tracker", None)
+        for result in batch.ue_results:
+            ue_by_id[result.ue_id].UPD_DL_THROUGHPUT_BPS(result.transmitted_bits, 1)
+            if qci_tracker is not None and result.has_buffer:
+                bytes_by_qci = {}
+                if result.transport_block is not None:
+                    for packet in result.transport_block.buffer:
+                        bytes_by_qci[packet.qci] = bytes_by_qci.get(packet.qci, 0) + packet.size
+                qci_tracker.update_all_qcis(result.ue_id, bytes_by_qci)
+        self.last_ue_transmitted_bits = batch.transmitted_bits
+        self.last_dl_batch = batch
 
 
     def _build_result(self, allocation: Dict, users: List[Dict],
@@ -1027,7 +1124,8 @@ class SchedulerInterface:
             'allocation': allocation,
             'statistics': {},
             'bitmap': bitmap,
-            'pdcch_stats': pdcch_stats}
+            'pdcch_stats': pdcch_stats,
+            'transport_blocks': self.last_dl_batch.transport_blocks}
 
     #TODO: метод будет преобразован или полностью убран,
     # когда в планировщиках останется только формирование bitmap
@@ -1036,6 +1134,25 @@ class SchedulerInterface:
         """Хук обработки полного отказа PDCCH для всех UE в TTI."""
         if self._allocator is not None:
             self._allocator.on_pdcch_blocked_all(eligible_count, self._rw_state_view)
+
+    def _complete_empty_dl_tti(self, users: List[Dict], *, preserve_pdcch_blocked: bool = False) -> Dict:
+        """Завершить TTI без назначений и учесть нулевую передачу.
+
+        EWMA обновляется намеренно один раз за прошедший TTI для каждого
+        входного UE и всех зарегистрированных QCI у UE с буфером.
+        После сброса прежнего отчёта сохраняется отчёт текущего TTI.
+
+        Args:
+            users: Пользователи, для которых нужно учесть нулевую передачу.
+            preserve_pdcch_blocked: Сохранить число блокировок PDCCH.
+
+        Returns:
+            Dict: Результат без назначений и транспортных блоков.
+        """
+        result = self._empty_result(preserve_pdcch_blocked=preserve_pdcch_blocked)
+        self._process_buffers(self._last_tti, users, {})
+        self._last_users = users
+        return result
 
     def _empty_result(self, preserve_pdcch_blocked: bool = False) -> Dict:
         """
@@ -1068,8 +1185,10 @@ class SchedulerInterface:
         self.last_ue_transmitted_bits = {}
         self._last_allocation_result = None
         self._last_ue_capacity_bits = {}
+        self.last_dl_batch = None
 
         return {
+            'transport_blocks': (),
             'allocation': {},
             'statistics': {},
             'bitmap': {},
@@ -1208,33 +1327,48 @@ class SchedulerInterface:
             grid = _AllocationGridView(self.lte_grid, tti, granted)
             proposal = self._custom_policy is not None
             pending = None
-            if proposal:
-                def candidates(users):
-                    return [{k: u[k] for k in ("UE_ID", "priority", "bs_buffer_size") if k in u}
-                            for u in users]
+            try:
+                if proposal:
+                    def candidates(users):
+                        return [{k: u[k] for k in ("UE_ID", "priority", "bs_buffer_size") if k in u}
+                                for u in users]
 
-                raw = self._custom_policy.propose(
-                    tti, candidates(eligible_ues), candidates(ues_with_pdcch),
-                    views, self._ro_state_view,
+                    raw = self._custom_policy.propose(
+                        tti, candidates(eligible_ues), candidates(ues_with_pdcch),
+                        views, self._ro_state_view,
+                    )
+                else:
+                    if self._has_rr_state:
+                        pending = replace(self.state, ue_last_served=self.state.ue_last_served.copy())
+                    raw = self._allocator.allocate_result(
+                        tti, ues_with_pdcch, eligible_ues,
+                        replace(views, grid=grid),
+                        LegacyStateView(pending) if pending is not None else self._rw_state_view,
+                    )
+                self._assert_tti_binding()
+                reserved_count = len(grid.acquired)
+                result = _validate_allocation(
+                    raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
+                    subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
+                    mcs_by_ue=self._mcs_by_ue or None,
                 )
-            else:
-                if self._has_rr_state:
-                    pending = replace(self.state, ue_last_served=self.state.ue_last_served.copy())
-                raw = self._allocator.allocate_result(
-                    tti, ues_with_pdcch, eligible_ues,
-                    replace(views, grid=grid),
-                    LegacyStateView(pending) if pending is not None else self._rw_state_view,
-                )
-            reserved_count = len(grid.acquired)
-            result = _validate_allocation(
-                raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
-                subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
-            )
-            if not proposal:
-                grid.rollback(uid for uid in grid.acquired if not result.ue_prbs.get(uid))
-            elif not grid.commit(result.ue_prbs):
-                logging.getLogger(__name__).warning("TTI %s failed to commit proposal", tti)
-                result = AllocationResult({uid: [] for uid in eligible})
+                self._assert_tti_binding()
+                if not proposal:
+                    grid.rollback(uid for uid in grid.acquired if not result.ue_prbs.get(uid))
+                elif not grid.commit(result.ue_prbs):
+                    logging.getLogger(__name__).warning("TTI %s failed to commit proposal", tti)
+                    result = AllocationResult({uid: [] for uid in eligible})
+                self._assert_tti_binding()
+            except _RollbackError as exc:
+                # Шаг прерван: освобождаем также ранее валидные выдачи.
+                # CCE сохраняются только для действительно оставшихся PRB.
+                grid.rollback(tuple(grid.acquired))
+                raise _RollbackError(tti, grid.acquired) from exc
+            except Exception:
+                # Ни один выделенный этой операцией RBG не должен остаться
+                # занятым, если стратегия или валидация прервали планирование.
+                grid.rollback(tuple(grid.acquired))
+                raise
             if pending is not None and grid.acquired:
                 # После частичного отказа смещения рассчитаны для другой очереди.
                 if len(grid.acquired) == reserved_count:
@@ -1300,6 +1434,7 @@ class PDCCHManager:
         """
 
         self._validate_parameters(bandwidth, pcfich)
+        pcfich = int(pcfich)
 
         self.bandwidth = bandwidth
         self.pcfich    = pcfich
@@ -1311,11 +1446,10 @@ class PDCCHManager:
         if max_dl_cce_allowance is None:
             self.max_dl_cce = self.total_cce
         else:
-            if max_dl_cce_allowance > self.total_cce:
-                raise ValueError(
-                    f"max_dl_cce_allowance ({max_dl_cce_allowance})"
-                    f"Cannot exceed total_cce! ({self.total_cce})")
-            self.max_dl_cce = max_dl_cce_allowance
+            if (not GLOBALS.is_integer(max_dl_cce_allowance)
+                    or not 1 <= max_dl_cce_allowance <= self.total_cce):
+                raise ValueError(f"max_dl_cce_allowance must be an integer in [1, {self.total_cce}]")
+            self.max_dl_cce = int(max_dl_cce_allowance)
 
         # определение текущего tti
         self.num_assigned_cce = 0
@@ -1340,7 +1474,7 @@ class PDCCHManager:
             ValueError: При некорректных значениях
         """
         # Проверка bandwidth
-        valid_bandwidths = [1.4, 3, 5, 10, 15, 20]
+        valid_bandwidths = list(GLOBALS.BANDWIDTH_TO_RB)
         if bandwidth not in valid_bandwidths:
             raise ValueError(
                 f"Unsupported bandwidth: {bandwidth} MHz. "
@@ -1349,11 +1483,11 @@ class PDCCHManager:
 
         # Проверка pcfich в зависимости от bandwidth
         if bandwidth == 1.4:
-            valid_pcfich = [2, 3, 4]
+            valid_pcfich = [2, 3]  # (1.4, 4) отсутствует в таблице CCE модели.
         else:  # >= 3 MHz
             valid_pcfich = [1, 2, 3]
 
-        if pcfich not in valid_pcfich:
+        if not GLOBALS.is_integer(pcfich) or pcfich not in valid_pcfich:
             raise ValueError(
                 f"Invalid pcfich: {pcfich} for bandwidth {bandwidth} MHz. "
                 f"Valid values: {valid_pcfich}"
@@ -1363,7 +1497,7 @@ class PDCCHManager:
         if bandwidth == 5 and pcfich == 1:
             import warnings
             warnings.warn(
-                "PCFICH=1 with 5MHz bandwidth provides only 8 CCE, "
+                "PCFICH=1 with 5MHz bandwidth provides only 3 CCE, "
                 "which may be insufficient for Common/Broadcast messages. "
                 "Consider using PCFICH=2 (12 CCE) or PCFICH=3 (20 CCE).",
                 stacklevel=2,
@@ -1383,7 +1517,7 @@ class PDCCHManager:
             ValueError: Если комбинация (bandwidth, pcfich) не поддерживается
 
         Note:
-            - Для 1.4 MHz: PCFICH может быть 2, 3 или 4
+            - Для 1.4 MHz: в текущей таблице поддерживаются PCFICH 2 и 3
             - Для >= 3 MHz: PCFICH может быть 1, 2 или 3
             - PCFICH=2 - наиболее распространенное значение (баланс между PDCCH и PDSCH)
         """
@@ -1504,6 +1638,8 @@ class PDCCHManager:
             Метод НЕ изменяет состояние PDCCHManager, только проверяет.
             Для фактического выделения используйте allocate_cce().
         """
+        if not GLOBALS.is_integer(required_cce) or required_cce <= 0:
+            raise ValueError("required_cce must be a positive integer")
         available_cce = self.max_dl_cce - self.num_assigned_cce
 
         is_available  = required_cce <= available_cce
@@ -1541,6 +1677,11 @@ class PDCCHManager:
             - Перед вызовом рекомендуется использовать check_cce_availability()
             - При повторном выделении одному UE выдается warning и возвращается False
         """
+        if not GLOBALS.is_integer(ue_id) or ue_id < 0:
+            raise ValueError("UE_ID must be a nonnegative integer")
+        if not GLOBALS.is_integer(cce_count) or cce_count <= 0:
+            raise ValueError("cce_count must be a positive integer")
+        ue_id, cce_count = int(ue_id), int(cce_count)
         # Проверка получил ли уже этот UE CCE в этом TTI
         if ue_id in self.cce_allocations:
             if self.verbose:
@@ -1784,6 +1925,7 @@ class FDxProportionalFairScheduler(SchedulerInterface):
 class BasicQosAwareScheduler(SchedulerInterface):
     """Группировка по HOL с приоритетом GBR, метрика Coita или PF."""
 
+    requires_layered_buffer = True
     _registry_key = "BasicQosAware"
     _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
@@ -1816,6 +1958,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
 class QosAwareScheduler(SchedulerInterface):
     """QoS с отдельным бюджетом каждого потока UE/QCI."""
 
+    requires_layered_buffer = True
     _registry_key = "QosAware"
     _default_pair = SCHEDULER_REGISTRY[_registry_key]
 

@@ -94,6 +94,7 @@ def _rotate_window(
 class RoundRobinRanker:
     """Стратегия ранжирования RoundRobin по циклическому смещению и last-served (M5a)."""
 
+    fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ()
     __slots__ = ()
 
@@ -143,6 +144,7 @@ class FDProportionalFairRanker(ProportionalFairRanker):
 class FDFairGreedyRanker:
     """Стратегия ранжирования FD_FGS по rr_ue_offset без пересортировки ue_last_served (M6c)."""
 
+    fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
     __slots__ = ()
 

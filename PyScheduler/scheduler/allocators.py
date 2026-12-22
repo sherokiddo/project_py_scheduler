@@ -143,19 +143,25 @@ class RRCyclicAllocator(ResourceAllocator):
         # Оценка WB одинакова для всех RBG одного UE в пределах вызова.
         rates = {}
         for rbg_idx in range(total_rbg):
-            ue_id = ues_with_pdcch[ue_index % num_ues]["UE_ID"]
-            ue_index += 1
-            if remaining_buffer[ue_id] <= 0:
-                continue
-            if ue_id not in rates:
-                rates[ue_id] = _wb_bits_per_rb(ue_id, views)
-            if rates[ue_id] <= 0 or not views.grid.allocate_rbg(tti, rbg_idx, ue_id):
-                continue
-
-            rb_indices = views.grid.rbg_indices(rbg_idx)
-            allocation[ue_id].extend(rb_indices)
-            transmitted_bytes = len(rb_indices) * rates[ue_id] // GLOBALS.BITS_PER_BYTE
-            remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - transmitted_bytes)
+            if not any(remaining_buffer.values()):
+                break
+            for _ in range(num_ues):
+                ue_id = ues_with_pdcch[ue_index % num_ues]["UE_ID"]
+                ue_index += 1
+                if remaining_buffer[ue_id] <= 0:
+                    continue
+                if ue_id not in rates:
+                    rates[ue_id] = _wb_bits_per_rb(ue_id, views)
+                if rates[ue_id] <= 0:
+                    remaining_buffer[ue_id] = 0
+                    continue
+                if not views.grid.allocate_rbg(tti, rbg_idx, ue_id):
+                    continue
+                rb_indices = views.grid.rbg_indices(rbg_idx)
+                allocation[ue_id].extend(rb_indices)
+                transmitted_bytes = GLOBALS.bits_to_bytes(len(rb_indices) * rates[ue_id])
+                remaining_buffer[ue_id] = max(0, remaining_buffer[ue_id] - transmitted_bytes)
+                break
 
         _finalize_rr_state(
             ues_with_pdcch,
@@ -203,6 +209,7 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD per-RBG selection"
     _log_tag: str = "FD_BestCQI"
+    _balance_equal_metrics = False
     __slots__ = ()
 
     def __init__(self):
@@ -263,7 +270,11 @@ class FDPerRBGAllocator(_ResultAllocateMixin, ResourceAllocator):
                 metric, precomputed_bits = self._score_candidate(
                     user, cqi, rbg_width, views
                 )
-                if metric > best_metric:
+                if metric > best_metric or (
+                    self._balance_equal_metrics and metric == best_metric
+                    and best_user is not None
+                    and len(allocation[ue_id]) < len(allocation[best_user["UE_ID"]])
+                ):
                     best_metric = metric
                     best_user = user
                     best_cqi = cqi
@@ -303,6 +314,7 @@ class FDProportionalFairAllocator(FDPerRBGAllocator):
     uses_rr_state: bool = False
     _prefilter_reason: str = "FD-PF per-RBG selection"
     _log_tag: str = "FDxProportionalFair"
+    _balance_equal_metrics = True
     __slots__ = ()
 
     def _score_candidate(
@@ -449,6 +461,7 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
 class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
     """Распределение RBG для BasicQosAwareScheduler с учётом очередей по QCI."""
 
+    requires_layered_buffer = True
     channel_awareness = ("WB", "SB")
 
     def __init__(self, grouping_parameter=50, metric_mode="coita"):
@@ -582,10 +595,13 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
             )
 
             if remaining_buffer[best_ue_id] <= 0:
-                if best_flow_user in selected_group:
-                    selected_group.remove(best_flow_user)
-                if not selected_group:
-                    selected_group_map.pop(max_group, None)
+                # UE может иметь несколько LC в разных HOL-группах.
+                # После исчерпания общего бюджета не оставлять его в других группах.
+                for groups in (gbr_groups, non_gbr_groups):
+                    for group in list(groups):
+                        groups[group] = [flow for flow in groups[group] if flow[0] != best_ue_id]
+                        if not groups[group]:
+                            del groups[group]
 
         return AllocationResult(allocation, capacity_bits)
 
@@ -593,6 +609,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
 class QosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
     """Распределение RBG для QosAwareScheduler с учётом очередей по QCI."""
 
+    requires_layered_buffer = True
     channel_awareness = ("WB", "SB")
 
     requires_multiplexing = True

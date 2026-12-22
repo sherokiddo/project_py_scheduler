@@ -182,6 +182,7 @@ from scheduler.core import (
     QosAwareScheduler,
     RoundRobinScheduler,
     SchedulerInterface,
+    default_lcid_for_bearer,
 )
 from scheduler.core import _is_valid_cqi as _is_valid_cqi
 from scheduler.policies import QosMultiplexingPolicy
@@ -205,6 +206,7 @@ from TRAFFIC_MODEL import QCI
 from TRANSPORT_BLOCK import TransportBlock
 
 __all__ = [
+    "default_lcid_for_bearer",
     "AdaptiveModulationAndCoding",
     "AllocationProposal",
     "AllocationResult",
