@@ -526,11 +526,11 @@ class SimulationAPI(ISimulationAPI):
         2. Раннер собирает ядро, запускает SM, возвращает file_prefix.
         3. API читает файлы и собирает результат.
         """
-        errors = self.validate(spec)
+        runner = self._runner_factory()
+        errors = self._validate(spec, runner)
         if errors:
             raise ValueError(f"Ошибка валидации конфига: {errors}")
 
-        runner = self._runner_factory()
         file_prefix = runner.run(spec)
 
         # При выключенной статистике файлы не пишутся вовсе. Проверять диск
@@ -567,7 +567,10 @@ class SimulationAPI(ISimulationAPI):
         Инварианты проверяются в __post_init__ DTO; здесь — только то,
         что требует знания реестров раннера.
         """
-        runner = self._runner_factory()
+        return self._validate(spec, self._runner_factory())
+
+    def _validate(self, spec: SimulationSpec, runner: ISimulationRunner) -> List[str]:
+        """Внутренняя проверка с готовым раннером: run() не создаёт второго."""
         errors: List[str] = []
 
         if spec.scenario not in runner.list_scenarios():
