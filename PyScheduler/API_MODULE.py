@@ -564,9 +564,15 @@ class SimulationAPI(ISimulationAPI):
                 f"(сценарий 'qos'), но задан сценарий 'simple'."
             )
 
-        # pcfich зависит от полосы: для 1.4 МГц допустимы 2/3/4, иначе 1/2/3
+        # pcfich зависит от полосы. Для 1.4 МГц _validate_parameters допускает
+        # 2/3/4, но CCE_TABLE не содержит ключа (1.4, 4), поэтому реально
+        # работают только 2/3. Противоречие ядра учтено в #81.
         if spec.bs.bandwidth == 1.4:
-            valid_pcfich = {2, 3, 4}
+            valid_pcfich = {2, 3}
+        else:
+            valid_pcfich = {1, 2, 3}
+        if spec.bs.bandwidth == 1.4:
+            valid_pcfich = {2, 3}
         else:
             valid_pcfich = {1, 2, 3}
         if spec.scheduler.pcfich not in valid_pcfich:
