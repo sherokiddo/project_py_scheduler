@@ -414,9 +414,14 @@ class SimulationResult:
 
     csv_path: Optional[str] = None
     detailed_csv_path: Optional[str] = None
+    qos_csv_path: Optional[str] = None
 
     def to_files(self) -> Dict[str, Optional[str]]:
-        return {"main": self.csv_path, "detailed": self.detailed_csv_path}
+        return {
+            "main": self.csv_path,
+            "detailed": self.detailed_csv_path,
+            "qos": self.qos_csv_path,
+        }
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -523,9 +528,11 @@ class SimulationAPI(ISimulationAPI):
         if not spec.stats.enabled:
             csv_path = None
             detailed_csv_path = None
+            qos_csv_path = None
         else:
             csv_path = _existing(f"{file_prefix}.csv")
             detailed_csv_path = _existing(f"{file_prefix}_detailed.csv")
+            qos_csv_path = _existing(f"{file_prefix}_qos.csv")
 
         metrics = _parse_stats_files(csv_path)
 
@@ -539,6 +546,7 @@ class SimulationAPI(ISimulationAPI):
             avg_prb_utilization_pct=metrics["avg_prb_utilization_pct"],
             csv_path=csv_path,
             detailed_csv_path=detailed_csv_path,
+            qos_csv_path=qos_csv_path,
         )
 
     def validate(self, spec: SimulationSpec) -> List[str]:
