@@ -79,3 +79,27 @@ def test_qos_csv_and_jain_exposed(tmp_path, monkeypatch):
     assert res.qos_csv_path is not None
     assert res.to_files()["qos"] == res.qos_csv_path
     assert res.jain_fairness is not None
+
+
+def test_buffer_mode_derived_from_scenario():
+    spec = SimulationSpec(scenario="qos", duration=50,
+                          scheduler=SchedulerConfig(algorithm="QosAware"))
+    assert spec.bs.use_simple_buffer is None
+    assert api().validate(spec) == []
+
+
+@pytest.mark.parametrize("scenario,flag", [
+    ("qos", True),
+    ("simple", False),
+])
+def test_buffer_flag_contradiction_rejected(scenario, flag):
+    with pytest.raises(ValueError):
+        SimulationSpec(scenario=scenario, bs=BSConfig(use_simple_buffer=flag))
+
+
+@pytest.mark.parametrize("scenario,flag", [
+    ("qos", False),
+    ("simple", True),
+])
+def test_buffer_flag_consistent_accepted(scenario, flag):
+    SimulationSpec(scenario=scenario, bs=BSConfig(use_simple_buffer=flag))

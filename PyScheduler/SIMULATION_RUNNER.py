@@ -140,15 +140,22 @@ class SimulationRunner(ISimulationRunner):
     def _build_bs(self, spec: "SimulationSpec") -> BaseStation:
         """
         Создать БС. Режим буфера выводится из сценария:
-        для qos всегда Layered, иначе — по флагу пользователя.
+        simple -> Simple, qos -> Layered. Явный флаг bs.use_simple_buffer
+        проверен на согласованность в SimulationSpec.__post_init__,
+        поэтому здесь он либо None, либо совпадает с выводом.
         """
+        use_simple_buffer = (
+            spec.scenario == "simple"
+            if spec.bs.use_simple_buffer is None
+            else spec.bs.use_simple_buffer
+        )
         return BaseStation(
             x=spec.bs.x,
             y=spec.bs.y,
             height=spec.bs.height,
             frequency_GHz=spec.bs.frequency_GHz,
             bandwidth=spec.bs.bandwidth,
-            use_simple_buffer=spec.bs.use_simple_buffer and spec.scenario == "simple",
+            use_simple_buffer=use_simple_buffer,
             ch_model_type=spec.bs.ch_model_type,
             enable_tdl=spec.bs.enable_tdl,
         )

@@ -23,7 +23,7 @@
 #         v
 #     API парсит CSV -> SimulationResult
 #
-# Версия: 1.1.3
+# Версия: 1.1.4
 # Дата последнего изменения: 2026-12-22
 # Версия Python Kernel: 3.12.9
 # Автор: Кудрявцев Александр
@@ -99,6 +99,13 @@
 #   JFI и SE в CSV не пишутся.
 # - Регрессионная матрица tests/test_api_review78.py и tests/conftest.py
 #   для запуска pytest из каталога tests.
+#
+# Изменения v1.1.4 (контракт режима буфера, дискуссия PR #78):
+# - Режим буфера выводится только из сценария; bs.use_simple_buffer стал
+#   Optional[bool] = None: явное значение проверяется на согласованность
+#   в SimulationSpec.__post_init__ и отклоняется при противоречии.
+# - SIMULATION_RUNNER._build_bs больше не переопределяет флаг молча.
+# - Эталонный qos-спек не задаёт флаг явно: демонстрирует вывод из сценария.
 #------------------------------------------------------------------------------
 """
 
@@ -197,7 +204,9 @@ class BSConfig:
     frequency_GHz: float = 1.8
     bandwidth: float = 10
     ch_model_type: str = "UMa"
-    use_simple_buffer: bool = True
+    # None: режим буфера выводится из сценария (simple -> Simple, qos -> Layered).
+    # Явное значение должно совпадать с выводом, иначе SimulationSpec отклонит конфиг.
+    use_simple_buffer: Optional[bool] = None
     enable_tdl: bool = False
 
     def __post_init__(self):
@@ -390,6 +399,17 @@ class SimulationSpec:
         _require_positive_int(self.channel_interval, "Интервал канала")
         if self.scenario not in {"simple", "qos"}:
             raise ValueError(f"Неизвестный сценарий '{self.scenario}'. Допустимые: simple, qos")
+
+        # Режим буфера определяется сценарием; явный флаг должен совпадать.
+        if self.bs.use_simple_buffer is not None:
+            expected = self.scenario == "simple"
+            if self.bs.use_simple_buffer != expected:
+                mode = "Simple" if expected else "Layered"
+                raise ValueError(
+                    f"scenario='{self.scenario}' определяет режим буфера {mode}; "
+                    f"use_simple_buffer={self.bs.use_simple_buffer} противоречит ему. "
+                    f"Оставьте None (вывод из сценария) или приведите флаг в соответствие."
+                )
 
         if self.traffic_profiles is not None:
             self._validate_traffic_profiles()
@@ -659,7 +679,7 @@ class SimulationAPI(ISimulationAPI):
                 duration=1000,
                 seed=42,
                 scenario="qos",
-                bs=BSConfig(use_simple_buffer=False, enable_tdl=True),
+                bs=BSConfig(enable_tdl=True),
                 ues=UEConfig(count=5, ue_class="pedestrian"),
                 traffic=TrafficConfig(model_type="Poisson", packet_rate=1000),
                 scheduler=SchedulerConfig(algorithm="QosAware"),
