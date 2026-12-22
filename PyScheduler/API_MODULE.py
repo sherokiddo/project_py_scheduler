@@ -93,6 +93,7 @@ from typing import Optional, List, Dict, Any, Callable, Tuple
 from pathlib import Path
 import csv
 import math
+import re
 
 from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
 
@@ -124,10 +125,25 @@ def _require_positive_finite(value: Any, name: str) -> None:
         raise ValueError(f"{name}: ожидалось значение > 0, получено {value!r}")
 
 
+_BITRATE_RE = re.compile(r"^\d+(\.\d+)?\s*[kmg]?bps$", re.IGNORECASE)
+
+
+def _validate_bitrate(value: Any) -> None:
+    """Проверить формат строки битрейта '<число> [k|m|g]bps'."""
+    if not isinstance(value, str) or not _BITRATE_RE.match(value.strip()):
+        raise ValueError(
+            f"bitrate: ожидался формат '<число> [k|m|g]bps', получено {value!r}"
+        )
+
+
 def _validate_traffic_model(model_type: str, source: Any) -> None:
     """
-    Проверить, что модель трафика известна конфигурации и все её
-    обязательные параметры заданы и имеют допустимый тип.
+    Проверить, что модель трафика известна и все её параметры заданы,
+    имеют допустимый тип, знак и формат.
+
+    Проверяются только параметры, которые модель реально принимает
+    (по TRAFFIC_MODEL_PARAMS): неиспользуемые поля игнорируются, поэтому
+    Periodic с packet_rate=-5 больше не отклоняется.
 
     Args:
         model_type: Название модели трафика.
@@ -135,34 +151,26 @@ def _validate_traffic_model(model_type: str, source: Any) -> None:
 
     Raises:
         ValueError: Модель не поддерживается, параметр отсутствует,
-            целочисленный параметр передан дробным или значение неположительное.
+            имеет неверный тип, знак или формат.
     """
-    required = TRAFFIC_MODEL_PARAMS.get(model_type)
-    if required is None:
+    allowed = TRAFFIC_MODEL_PARAMS.get(model_type)
+    if allowed is None:
         supported = ", ".join(sorted(TRAFFIC_MODEL_PARAMS))
         raise ValueError(
             f"Модель '{model_type}' не поддерживается конфигурацией трафика. "
             f"Доступные: {supported}"
         )
 
-    missing = [name for name in required if getattr(source, name, None) is None]
-    if missing:
-        raise ValueError(
-            f"Для модели {model_type} обязательны параметры: {', '.join(missing)}"
-        )
-
-    for name in _INT_TRAFFIC_PARAMS:
+    for name in allowed:
         value = getattr(source, name, None)
         if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"{name} должен быть целым числом, получено {value!r}")
-        if value <= 0:
-            raise ValueError(f"{name} должен быть > 0, получено {value}")
-
-    rate = getattr(source, "packet_rate", None)
-    if rate is not None and rate <= 0:
-        raise ValueError(f"packet_rate должен быть > 0, получено {rate}")
+            raise ValueError(f"Для модели {model_type} обязателен параметр: {name}")
+        if name in _INT_TRAFFIC_PARAMS:
+            _require_positive_int(value, name)
+        elif name == "bitrate":
+            _validate_bitrate(value)
+        else:
+            _require_positive_finite(value, name)
 
 
 @dataclass(slots=True)
