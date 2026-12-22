@@ -64,7 +64,8 @@
 # - Снято ограничение "только Poisson" — каждая модель несёт свои параметры.
 # - Реализован парсинг CSV StatsManager (locale='ru', разделитель ';').
 #
-# Изменения v1.1.1:
+# Версия: 1.1.2
+# Дата последнего изменения: 2026-12-22
 # - Требования к параметрам моделей берутся из контракта (TRAFFIC_MODEL_PARAMS):
 #   единственный источник для API и раннера.
 # - Добавлена валидация BSConfig, SchedulerConfig, StatsConfig.
@@ -91,6 +92,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Callable, Tuple
 from pathlib import Path
 import csv
+import math
 
 from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
 
@@ -102,6 +104,24 @@ _METRIC_LEVELS: Tuple[str, ...] = ("none", "basic", "advanced", "full")
 
 # Параметры, которые ядро принимает только целыми (PeriodicModel).
 _INT_TRAFFIC_PARAMS: Tuple[str, ...] = ("packet_interval", "packet_size")
+
+
+def _require_positive_int(value: Any, name: str) -> None:
+    """Отклонить bool, не-целое и неположительное значение."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name}: ожидалось целое число, получено {value!r}")
+    if value <= 0:
+        raise ValueError(f"{name}: ожидалось значение > 0, получено {value!r}")
+
+
+def _require_positive_finite(value: Any, name: str) -> None:
+    """Отклонить bool, не-число, NaN, inf и неположительное значение."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}: ожидалось число, получено {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name}: ожидалось конечное число, получено {value!r}")
+    if value <= 0:
+        raise ValueError(f"{name}: ожидалось значение > 0, получено {value!r}")
 
 
 def _validate_traffic_model(model_type: str, source: Any) -> None:
@@ -158,10 +178,8 @@ class BSConfig:
     enable_tdl: bool = False
 
     def __post_init__(self):
-        if self.height <= 0:
-            raise ValueError(f"Высота БС должна быть > 0, получено {self.height}")
-        if self.frequency_GHz <= 0:
-            raise ValueError(f"Частота должна быть > 0, получено {self.frequency_GHz}")
+        _require_positive_finite(self.height, "Высота БС")
+        _require_positive_finite(self.frequency_GHz, "Частота БС")
 
         # Дублирование констант из PDCCHManager._validate_parameters.
         # Устраняется в задаче #81 (вынос в GLOBALS).
@@ -184,8 +202,7 @@ class UEConfig:
     y_max: float = 500
 
     def __post_init__(self):
-        if self.count <= 0:
-            raise ValueError(f"Количество UE должно быть > 0, получено {self.count}")
+        _require_positive_int(self.count, "Количество UE")
         valid_classes = {"random", "pedestrian", "cyclist", "car"}
         if self.ue_class not in valid_classes:
             raise ValueError(
@@ -208,16 +225,13 @@ class SchedulerConfig:
     enable_window: bool = True
 
     def __post_init__(self):
-        if self.window_size <= 0:
-            raise ValueError(f"window_size должен быть > 0, получено {self.window_size}")
-        if self.max_dl_ue_tti is not None and self.max_dl_ue_tti <= 0:
-            raise ValueError(
-                f"max_dl_ue_tti должен быть > 0, получено {self.max_dl_ue_tti}"
-            )
-        if self.max_dl_cce_allowance is not None and self.max_dl_cce_allowance <= 0:
-            raise ValueError(
-                f"max_dl_cce_allowance должен быть > 0, получено {self.max_dl_cce_allowance}"
-            )
+        if isinstance(self.pcfich, bool) or not isinstance(self.pcfich, int):
+            raise ValueError(f"pcfich: ожидалось целое число, получено {self.pcfich!r}")
+        _require_positive_int(self.window_size, "window_size")
+        if self.max_dl_ue_tti is not None:
+            _require_positive_int(self.max_dl_ue_tti, "max_dl_ue_tti")
+        if self.max_dl_cce_allowance is not None:
+            _require_positive_int(self.max_dl_cce_allowance, "max_dl_cce_allowance")
 
 
 @dataclass(slots=True)
@@ -232,10 +246,7 @@ class StatsConfig:
     file_prefix: str = "sim_stats"
 
     def __post_init__(self):
-        if self.collect_interval <= 0:
-            raise ValueError(
-                f"collect_interval должен быть > 0, получено {self.collect_interval}"
-            )
+        _require_positive_int(self.collect_interval, "collect_interval")
         for name in ("scheduler_level", "amc_level", "pdcch_level", "qos_level"):
             value = getattr(self, name)
             if value not in _METRIC_LEVELS:
@@ -287,6 +298,7 @@ class BearerProfile:
     bitrate: Optional[str] = None
 
     def __post_init__(self):
+        _require_positive_int(self.qci, "QCI")
         if not 1 <= self.qci <= 9:
             raise ValueError(f"QCI должен быть от 1 до 9, получено {self.qci}")
         _validate_traffic_model(self.model_type, self)
@@ -304,8 +316,7 @@ class UEProfile:
     bearers: Tuple[BearerProfile, ...]
 
     def __post_init__(self):
-        if self.ue_id <= 0:
-            raise ValueError(f"ue_id должен быть > 0, получено {self.ue_id}")
+        _require_positive_int(self.ue_id, "ue_id")
 
         # Список снаружи сделал бы frozen-профиль мутабельным изнутри.
         if isinstance(self.bearers, list):
@@ -350,18 +361,10 @@ class SimulationSpec:
     traffic_profiles: Optional[List[UEProfile]] = None
 
     def __post_init__(self):
-        if self.duration <= 0:
-            raise ValueError(f"Длительность симуляции должна быть > 0, получено {self.duration}")
-        if self.update_interval <= 0:
-            raise ValueError(
-                f"Интервал обновления должен быть > 0, получено {self.update_interval}"
-            )
-        if self.mobility_interval <= 0:
-            raise ValueError(
-                f"Интервал мобильности должен быть > 0, получено {self.mobility_interval}"
-            )
-        if self.channel_interval <= 0:
-            raise ValueError(f"Интервал канала должен быть > 0, получено {self.channel_interval}")
+        _require_positive_int(self.duration, "Длительность симуляции")
+        _require_positive_int(self.update_interval, "Интервал обновления")
+        _require_positive_int(self.mobility_interval, "Интервал мобильности")
+        _require_positive_int(self.channel_interval, "Интервал канала")
         if self.scenario not in {"simple", "qos"}:
             raise ValueError(f"Неизвестный сценарий '{self.scenario}'. Допустимые: simple, qos")
 
@@ -581,16 +584,12 @@ class SimulationAPI(ISimulationAPI):
             valid_pcfich = {2, 3}
         else:
             valid_pcfich = {1, 2, 3}
-        if spec.bs.bandwidth == 1.4:
-            valid_pcfich = {2, 3}
-        else:
-            valid_pcfich = {1, 2, 3}
         if spec.scheduler.pcfich not in valid_pcfich:
             errors.append(
                 f"pcfich={spec.scheduler.pcfich} недопустим для bandwidth="
                 f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
             )
-        
+
         if spec.bs.ch_model_type not in runner.list_channel_models():
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
