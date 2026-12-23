@@ -42,6 +42,10 @@ TRAFFIC_MODEL_PARAMS: Dict[str, Tuple[str, ...]] = {
     "ConstBitrate": ("bitrate", "packet_size"),
 }
 
+# Сценарии симуляции — единый источник для API и раннера.
+# Устраняет дублирование литерала {"simple", "qos"} в нескольких местах.
+SCENARIOS: Tuple[str, ...] = ("simple", "qos")
+
 
 class ISimulationRunner(ABC):
     """Контракт сборщика сценария."""

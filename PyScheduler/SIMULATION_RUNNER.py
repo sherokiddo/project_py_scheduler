@@ -48,7 +48,7 @@ from typing import Callable, Dict, List, Optional, TYPE_CHECKING
 
 import numpy as np
 
-from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
+from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS, SCENARIOS
 from SIMULATION_MANAGER import (
     SimulationManager, StatisticsConfig, LevelsConfig, MetricLevel, StatsManager,
 )
@@ -306,7 +306,7 @@ class SimulationRunner(ISimulationRunner):
 
     def list_scenarios(self) -> List[str]:
         """Сценарии, которые умеет собирать раннер."""
-        return ["simple", "qos"]
+        return list(SCENARIOS)
 
     def list_algorithms(self) -> List[str]:
         """Алгоритмы планировщика из реестра ядра."""

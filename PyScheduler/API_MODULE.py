@@ -117,7 +117,7 @@ import csv
 import math
 import re
 
-from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS
+from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS, SCENARIOS
 
 # ==============================================================================
 # 1. КОНФИГИ (ВХОД)
@@ -397,8 +397,11 @@ class SimulationSpec:
         _require_positive_int(self.update_interval, "Интервал обновления")
         _require_positive_int(self.mobility_interval, "Интервал мобильности")
         _require_positive_int(self.channel_interval, "Интервал канала")
-        if self.scenario not in {"simple", "qos"}:
-            raise ValueError(f"Неизвестный сценарий '{self.scenario}'. Допустимые: simple, qos")
+        if self.scenario not in SCENARIOS:
+            raise ValueError(
+                f"Неизвестный сценарий '{self.scenario}'. "
+                f"Допустимые: {', '.join(SCENARIOS)}"
+            )
 
         # Режим буфера определяется сценарием; явный флаг должен совпадать.
         if self.bs.use_simple_buffer is not None:
@@ -574,7 +577,7 @@ class SimulationAPI(ISimulationAPI):
         2. Раннер собирает ядро, запускает SM, возвращает file_prefix.
         3. API читает файлы и собирает результат.
         """
-        runner = self._runner_factory()
+        runner = self._get_runner()
         errors = self._validate(spec, runner)
         if errors:
             raise ValueError(f"Ошибка валидации конфига: {errors}")
@@ -615,7 +618,7 @@ class SimulationAPI(ISimulationAPI):
         Инварианты проверяются в __post_init__ DTO; здесь — только то,
         что требует знания реестров раннера.
         """
-        return self._validate(spec, self._runner_factory())
+        return self._validate(spec, self._get_runner())
 
     def _validate(self, spec: SimulationSpec, runner: ISimulationRunner) -> List[str]:
         """Внутренняя проверка с готовым раннером: run() не создаёт второго."""
@@ -699,31 +702,31 @@ class SimulationAPI(ISimulationAPI):
         raise ValueError(f"Неизвестный сценарий '{scenario}'")
 
     def get_qos_preset(self) -> List[Dict[str, Any]]:
-        return self._runner_factory().get_qos_preset()
+        return self._get_runner().get_qos_preset()
 
     def list_scenarios(self) -> List[str]:
         """Доступные сценарии симуляции."""
-        return self._runner_factory().list_scenarios()
+        return self._get_runner().list_scenarios()
 
     def list_algorithms(self) -> List[str]:
         """Доступные алгоритмы планировщика."""
-        return self._runner_factory().list_algorithms()
+        return self._get_runner().list_algorithms()
 
     def list_channel_models(self) -> List[str]:
         """Модели канала, работоспособные в текущем состоянии ядра."""
-        registry = self._runner_factory().list_channel_models()
+        registry = self._get_runner().list_channel_models()
         # *-SC падают в run() из-за известного бага ядра #75.
         # Исключение временное, снимается после мерджа #75.
         return [m for m in registry if not m.endswith("-SC")]
 
     def list_traffic_models(self) -> List[str]:
         """Модели трафика, которые API умеет сконфигурировать."""
-        registry = self._runner_factory().list_traffic_models()
+        registry = self._get_runner().list_traffic_models()
         return [m for m in registry if m in TRAFFIC_MODEL_PARAMS]
 
     def list_mobility_models(self) -> List[str]:
         """Доступные модели мобильности."""
-        return self._runner_factory().list_mobility_models()
+        return self._get_runner().list_mobility_models()
 
 
 # ==============================================================================
