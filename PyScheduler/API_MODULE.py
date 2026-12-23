@@ -403,7 +403,7 @@ class UEProfile:
             raise ValueError("QCI потоков должны быть уникальны в пределах UE")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class SimulationSpec:
     """Полный конфиг симуляции."""
     duration: int = 5000
