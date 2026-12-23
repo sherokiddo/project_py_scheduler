@@ -737,31 +737,15 @@ _RESULT_COLUMNS: Dict[str, str] = {
 }
 
 
-def _collect_column(rows: List[Dict[str, str]], column: str) -> List[float]:
-    """
-    Собрать числовые значения колонки CSV.
-
-    Пустые ячейки и нечисловые значения пропускаются: StatsManager пишет ''
-    для отсутствующих метрик, а локаль 'ru' даёт запятую как разделитель.
-    """
-    values: List[float] = []
-    for row in rows:
-        raw = row.get(column, "")
-        if not raw:
-            continue
-        try:
-            values.append(float(raw.replace(",", ".")))
-        except ValueError:
-            continue
-    return values
-
-
 def _parse_stats_files(csv_path: Optional[str]) -> Dict[str, Optional[float]]:
     """
     Парсинг основного CSV, сгенерированного StatsManager.
 
     Формат: разделитель ';', числа с запятой (locale='ru').
-    Метрики усредняются по всем TTI.
+    Метрики усредняются по всем TTI за один проход по файлу.
+
+    Существование файла гарантируется _existing() до вызова,
+    повторная проверка на диске здесь не нужна.
 
     Args:
         csv_path: Путь к основному CSV или None, если файла нет.
@@ -777,15 +761,27 @@ def _parse_stats_files(csv_path: Optional[str]) -> Dict[str, Optional[float]]:
         "avg_prb_utilization_pct": 0.0,
     }
 
-    if csv_path is None or not Path(csv_path).exists():
+    if csv_path is None:
         return result
 
-    with open(csv_path, "r", encoding="utf-8") as stream:
-        rows = list(csv.DictReader(stream, delimiter=";"))
+    sums = {key: 0.0 for key in _RESULT_COLUMNS}
+    counts = {key: 0 for key in _RESULT_COLUMNS}
 
-    for key, column in _RESULT_COLUMNS.items():
-        values = _collect_column(rows, column)
-        if values:
-            result[key] = sum(values) / len(values)
+    with open(csv_path, "r", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream, delimiter=";"):
+            for key, column in _RESULT_COLUMNS.items():
+                raw = row.get(column, "")
+                if not raw:
+                    continue
+                try:
+                    value = float(raw.replace(",", "."))
+                except ValueError:
+                    continue
+                sums[key] += value
+                counts[key] += 1
+
+    for key in _RESULT_COLUMNS:
+        if counts[key]:
+            result[key] = sums[key] / counts[key]
 
     return result
