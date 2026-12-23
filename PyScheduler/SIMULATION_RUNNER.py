@@ -131,8 +131,10 @@ class SimulationRunner(ISimulationRunner):
         """
         GLOBALS.SEED = spec.seed
         GLOBALS.CURRENT_TIME = 0
-        if spec.seed is not None:
-            np.random.seed(spec.seed)
+        # np.random.seed(None) пересевает генератор из системной энтропии.
+        # Вызываем всегда: иначе прогон с seed=None продолжит детерминированную
+        # последовательность предыдущего прогона и изоляции не будет.
+        np.random.seed(spec.seed)
 
         MapBorders.reset()
         MapBorders(spec.ues.x_min, spec.ues.x_max, spec.ues.y_min, spec.ues.y_max)
