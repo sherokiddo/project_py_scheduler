@@ -558,6 +558,13 @@ class SimulationAPI(ISimulationAPI):
                 В CLI это lambda: SimulationRunner(), в тестах — FakeRunner.
         """
         self._runner_factory = runner_factory
+        self._runner: Optional[ISimulationRunner] = None
+
+    def _get_runner(self) -> ISimulationRunner:
+        """Лениво создать раннер один раз и переиспользовать его."""
+        if self._runner is None:
+            self._runner = self._runner_factory()
+        return self._runner
 
     def run(self, spec: SimulationSpec) -> SimulationResult:
         """
