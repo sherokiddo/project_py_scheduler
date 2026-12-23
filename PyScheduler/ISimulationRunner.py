@@ -40,6 +40,10 @@ TRAFFIC_MODEL_PARAMS: Dict[str, Tuple[str, ...]] = {
     "OnOff": ("duration_on", "duration_off", "packet_rate"),
     "Periodic": ("packet_interval", "packet_size"),
     "ConstBitrate": ("bitrate", "packet_size"),
+    # MMPP: обязателен список интенсивностей по состояниям.
+    # transition_matrix пока не конфигурируется через API:
+    # ядро само строит матрицу по умолчанию для 1 или 3 состояний.
+    "MMPP": ("packet_rates",),
 }
 
 # Сценарии симуляции — единый источник для API и раннера.

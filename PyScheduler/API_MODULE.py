@@ -23,8 +23,8 @@
 #         v
 #     API парсит CSV -> SimulationResult
 #
-# Версия: 1.1.4
-# Дата последнего изменения: 2026-12-22
+# Версия: 1.1.5
+# Дата последнего изменения: 2026-12-23
 # Версия Python Kernel: 3.12.9
 # Автор: Кудрявцев Александр
 #
@@ -106,6 +106,17 @@
 #   в SimulationSpec.__post_init__ и отклоняется при противоречии.
 # - SIMULATION_RUNNER._build_bs больше не переопределяет флаг молча.
 # - Эталонный qos-спек не задаёт флаг явно: демонстрирует вывод из сценария.
+#
+# Изменения v1.1.5 (правки по ревью AndreyDvornikov, PR #78):
+# - Парсинг CSV за один проход: убраны list(...) и четырёхкратный обход
+#   колонок, дублирующая проверка существования файла.
+# - np.random.seed вызывается всегда: прогон с seed=None больше не продолжает
+#   последовательность предыдущего прогона.
+# - Ленивый кэш раннера: фабрика вызывается один раз на инстанс
+#   SimulationAPI, list_* и run() переиспользуют раннер.
+# - Сценарии вынесены в константу SCENARIOS контракта ISimulationRunner.
+# - Модель трафика MMPP поддержана в DTO и валидации: параметр packet_rates
+#   добавлен в TrafficConfig, BearerProfile и TRAFFIC_MODEL_PARAMS.
 #------------------------------------------------------------------------------
 """
 
@@ -158,6 +169,21 @@ def _validate_bitrate(value: Any) -> None:
         )
 
 
+def _validate_packet_rates(value: Any) -> None:
+    """Проверить список интенсивностей MMPP: непустой, конечные значения >= 0."""
+    if not isinstance(value, (list, tuple)) or len(value) == 0:
+        raise ValueError(
+            f"packet_rates: ожидался непустой список чисел, получено {value!r}"
+        )
+    for rate in value:
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            raise ValueError(f"packet_rates: ожидалось число, получено {rate!r}")
+        if not math.isfinite(rate) or rate < 0:
+            raise ValueError(
+                f"packet_rates: ожидалось конечное число >= 0, получено {rate!r}"
+            )
+
+
 def _validate_traffic_model(model_type: str, source: Any) -> None:
     """
     Проверить, что модель трафика известна и все её параметры заданы,
@@ -191,6 +217,8 @@ def _validate_traffic_model(model_type: str, source: Any) -> None:
             _require_positive_int(value, name)
         elif name == "bitrate":
             _validate_bitrate(value)
+        elif name == "packet_rates":
+            _validate_packet_rates(value)
         else:
             _require_positive_finite(value, name)
 
@@ -307,6 +335,8 @@ class TrafficConfig:
     packet_size: Optional[int] = None
     # ConstBitrate
     bitrate: Optional[str] = None
+    # MMPP
+    packet_rates: Optional[List[float]] = None
 
     def __post_init__(self):
         _validate_traffic_model(self.model_type, self)
@@ -328,6 +358,7 @@ class BearerProfile:
     packet_interval: Optional[int] = None
     packet_size: Optional[int] = None
     bitrate: Optional[str] = None
+    packet_rates: Optional[List[float]] = None
 
     def __post_init__(self):
         _require_positive_int(self.qci, "QCI")
