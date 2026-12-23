@@ -194,10 +194,12 @@ class SimulationRunner(ISimulationRunner):
             verbose_pdcch=spec.verbose,
         )
 
-    def _build_stats(self, spec: "SimulationSpec", scheduler, bs: BaseStation) -> Optional[StatsManager]:
+    def _build_stats(self, spec: "SimulationSpec", scheduler, buffer_provider) -> Optional[StatsManager]:
         """
         Собрать StatsManager. Возвращает None при stats.enabled=False.
         history_max_len считается из duration/collect_interval.
+        buffer_provider передаётся явно для устранения неявной зависимости
+        через scheduler.lte_grid.bs (этап E1).
         """
         if not spec.stats.enabled:
             return None
@@ -214,7 +216,7 @@ class SimulationRunner(ISimulationRunner):
             history_max_len=max(1, snapshots),
             file_prefix=spec.stats.file_prefix,
         )
-        return StatsManager(scheduler, stats_cfg, buffer_provider=bs)
+        return StatsManager(scheduler, stats_cfg, buffer_provider=buffer_provider)
 
     def _setup_traffic(self, sm: SimulationManager, ues: UECollection,
                        spec: "SimulationSpec") -> None:
