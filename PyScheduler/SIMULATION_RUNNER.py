@@ -96,7 +96,7 @@ class SimulationRunner(ISimulationRunner):
         ues = self._build_ues(spec, bs)
         grid = self._build_grid(spec, bs)
         scheduler = self._build_scheduler(spec, grid, bs)
-        stats = self._build_stats(spec, scheduler)
+        stats = self._build_stats(spec, scheduler, bs)
 
         # 3. Передача в SM
         sm = self._sm_factory()
@@ -194,7 +194,7 @@ class SimulationRunner(ISimulationRunner):
             verbose_pdcch=spec.verbose,
         )
 
-    def _build_stats(self, spec: "SimulationSpec", scheduler) -> Optional[StatsManager]:
+    def _build_stats(self, spec: "SimulationSpec", scheduler, bs: BaseStation) -> Optional[StatsManager]:
         """
         Собрать StatsManager. Возвращает None при stats.enabled=False.
         history_max_len считается из duration/collect_interval.
@@ -214,7 +214,7 @@ class SimulationRunner(ISimulationRunner):
             history_max_len=max(1, snapshots),
             file_prefix=spec.stats.file_prefix,
         )
-        return StatsManager(scheduler, stats_cfg)
+        return StatsManager(scheduler, stats_cfg, buffer_provider=bs)
 
     def _setup_traffic(self, sm: SimulationManager, ues: UECollection,
                        spec: "SimulationSpec") -> None:
@@ -245,8 +245,8 @@ class SimulationRunner(ISimulationRunner):
         Развернуть пресет в список профилей для setup_traffic_profiles.
 
         packet_rate делится по долям пресета и ограничен снизу 1.0.
-        Модели без packet_rate (Periodic, ConstBitrate) получают одинаковые
-        параметры на каждый bearer — делить там нечего.
+        Модели без скалярного packet_rate (Periodic, ConstBitrate, MMPP)
+        получают одинаковые параметры на каждый bearer — делить там нечего.
         """
         base_params = self._collect_model_params(spec.traffic)
         profiles = []
