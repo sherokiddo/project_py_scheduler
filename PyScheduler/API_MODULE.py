@@ -683,13 +683,13 @@ class SimulationAPI(ISimulationAPI):
                 f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
             )
 
-        if spec.bs.ch_model_type not in self.list_channel_models():
+        if spec.bs.ch_model_type not in runner.list_channel_models():
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
         if spec.mobility_model not in runner.list_mobility_models():
             errors.append(f"Модель мобильности '{spec.mobility_model}' не найдена.")
 
-        traffic_models = self.list_traffic_models()
+        traffic_models = runner.list_traffic_models()
         if spec.traffic.model_type not in traffic_models:
             errors.append(f"Модель трафика '{spec.traffic.model_type}' не найдена.")
 
