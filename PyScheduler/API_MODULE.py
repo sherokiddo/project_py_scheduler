@@ -223,7 +223,7 @@ def _validate_traffic_model(model_type: str, source: Any) -> None:
             _require_positive_finite(value, name)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class BSConfig:
     """Конфигурация базовой станции."""
     x: float = 0.0
@@ -251,7 +251,7 @@ class BSConfig:
             )
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class UEConfig:
     """Конфигурация пользовательских устройств."""
     count: int = 5
@@ -274,7 +274,7 @@ class UEConfig:
             raise ValueError(f"y_min должен быть < y_max, получено {self.y_min} >= {self.y_max}")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class SchedulerConfig:
     """Конфигурация планировщика."""
     algorithm: str = "RoundRobin"
@@ -294,7 +294,7 @@ class SchedulerConfig:
             _require_positive_int(self.max_dl_cce_allowance, "max_dl_cce_allowance")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class StatsConfig:
     """Конфигурация сбора статистики."""
     enabled: bool = True
@@ -317,7 +317,7 @@ class StatsConfig:
             raise ValueError("file_prefix не может быть пустым")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class TrafficConfig:
     """
     Глобальная конфигурация трафика.
@@ -683,13 +683,16 @@ class SimulationAPI(ISimulationAPI):
                 f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
             )
 
-        if spec.bs.ch_model_type not in runner.list_channel_models():
+        # Списки берём у переданного раннера (того, что выполнит прогон),
+        # но применяем ту же политику фильтрации, что и в публичных list_*.
+        channel_models = _usable_channel_models(runner.list_channel_models())
+        if spec.bs.ch_model_type not in channel_models:
             errors.append(f"Модель канала '{spec.bs.ch_model_type}' не найдена.")
 
         if spec.mobility_model not in runner.list_mobility_models():
             errors.append(f"Модель мобильности '{spec.mobility_model}' не найдена.")
 
-        traffic_models = runner.list_traffic_models()
+        traffic_models = _configurable_traffic_models(runner.list_traffic_models())
         if spec.traffic.model_type not in traffic_models:
             errors.append(f"Модель трафика '{spec.traffic.model_type}' не найдена.")
 
@@ -745,15 +748,11 @@ class SimulationAPI(ISimulationAPI):
 
     def list_channel_models(self) -> List[str]:
         """Модели канала, работоспособные в текущем состоянии ядра."""
-        registry = self._get_runner().list_channel_models()
-        # *-SC падают в run() из-за известного бага ядра #75.
-        # Исключение временное, снимается после мерджа #75.
-        return [m for m in registry if not m.endswith("-SC")]
+        return _usable_channel_models(self._get_runner().list_channel_models())
 
     def list_traffic_models(self) -> List[str]:
         """Модели трафика, которые API умеет сконфигурировать."""
-        registry = self._get_runner().list_traffic_models()
-        return [m for m in registry if m in TRAFFIC_MODEL_PARAMS]
+        return _configurable_traffic_models(self._get_runner().list_traffic_models())
 
     def list_mobility_models(self) -> List[str]:
         """Доступные модели мобильности."""
@@ -767,6 +766,16 @@ class SimulationAPI(ISimulationAPI):
 def _existing(path: str) -> Optional[str]:
     """Вернуть путь, если файл существует, иначе None."""
     return path if Path(path).exists() else None
+
+
+def _usable_channel_models(registry: List[str]) -> List[str]:
+    """Модели канала, работоспособные в текущем состоянии ядра (#75)."""
+    return [m for m in registry if not m.endswith("-SC")]
+
+
+def _configurable_traffic_models(registry: List[str]) -> List[str]:
+    """Модели трафика, которые API умеет сконфигурировать."""
+    return [m for m in registry if m in TRAFFIC_MODEL_PARAMS]
 
 
 # Соответствие полей SimulationResult колонкам CSV StatsManager.
