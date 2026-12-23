@@ -50,7 +50,8 @@ import numpy as np
 
 from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS, SCENARIOS
 from SIMULATION_MANAGER import (
-    SimulationManager, StatisticsConfig, LevelsConfig, MetricLevel, StatsManager,
+    SimulationManager, SimulationConfig, StatisticsConfig, LevelsConfig,
+    MetricLevel, StatsManager,
 )
 from BS_MODULE import BaseStation
 from UE_MODULE import UECollection
@@ -98,16 +99,23 @@ class SimulationRunner(ISimulationRunner):
         scheduler = self._build_scheduler(spec, grid, bs)
         stats = self._build_stats(spec, scheduler, bs)
 
-        # 3. Передача в SM
+        # 3. Передача в SM: целостная конфигурация + компоненты.
+        #    Порядок важен: сначала конфиг, потом БС, потому что
+        #    set_base_station перезаписывает use_legacy_traffic под тип буфера.
         sm = self._sm_factory()
+        sm.set_sim_config(SimulationConfig(
+            sim_duration=spec.duration,
+            update_interval=spec.update_interval,
+            mobility_update_interval=spec.mobility_interval,
+            channel_update_interval=spec.channel_interval,
+            bandwidth=spec.bs.bandwidth,
+            verbose=spec.verbose,
+        ))
         sm.set_base_station(bs)
         sm.set_ue_collection(ues)
         sm.set_lte_grid(grid)
         sm.set_scheduler(scheduler)
         sm.set_stats_manager(stats)
-        sm.set_sim_duration(spec.duration)
-        sm.set_mobility_interval(spec.mobility_interval)
-        sm.set_channel_interval(spec.channel_interval)
 
         # 4. Модели
         ues.SET_MOBILITY_MODEL(spec.mobility_model)
