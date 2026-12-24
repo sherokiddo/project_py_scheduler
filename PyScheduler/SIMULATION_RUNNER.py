@@ -121,9 +121,9 @@ class SimulationRunner(ISimulationRunner):
         ues.SET_MOBILITY_MODEL(spec.mobility_model)
         self._setup_traffic(sm, ues, spec)
 
-        # 5. Запуск (verbose строго по флагу)
-        if spec.verbose:
-            sm.enable_verbose_log(to_file=False)
+        # 5. Запуск.
+        #    verbose уже передан в SimulationConfig выше; повторный вызов
+        #    enable_verbose_log избыточен и дублировал флаг.
         sm.start_simulation()
 
         # 6. Префикс для API
