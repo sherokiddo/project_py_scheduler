@@ -84,6 +84,11 @@ if TYPE_CHECKING:
     from TRANSPORT_BLOCK import TransportBlock
 
 
+def _is_feedback_integer(value: object) -> bool:
+    """Проверить целое значение ACK/NACK, исключая интервалы времени NumPy."""
+    return GLOBALS.is_integer(value) and not isinstance(value, np.timedelta64)
+
+
 def validate_dl_probability(value: float) -> None:
     """Проверить вероятность успешного приёма транспортного блока.
 
@@ -94,7 +99,7 @@ def validate_dl_probability(value: float) -> None:
         TypeError: Передано логическое или нечисловое значение.
         ValueError: Значение вне диапазона [0, 1] или NaN.
     """
-    if not (GLOBALS.is_integer(value) or isinstance(value, (float, np.floating))):
+    if not (_is_feedback_integer(value) or isinstance(value, (float, np.floating))):
         raise TypeError("Вероятность успешного приёма должна быть числом")
     if not 0 <= value <= 1:
         raise ValueError("Вероятность успешного приёма должна быть в диапазоне [0, 1]")
@@ -113,7 +118,7 @@ def dl_feedback_provider(allocator: StreamAllocator, ue_id: int) -> RandomProvid
     Raises:
         ValueError: Некорректный идентификатор UE или повторная выдача потока.
     """
-    if not GLOBALS.is_integer(ue_id) or ue_id < 0:
+    if not _is_feedback_integer(ue_id) or ue_id < 0:
         raise ValueError("UE_ID должен быть неотрицательным целым числом")
     return allocator.get_provider("UE", "DL_TB_RECEPTION", int(ue_id))
 
@@ -788,12 +793,12 @@ class UserEquipment:
                 TTI, недопустимое время, повтор попытки или неверная вероятность.
             TypeError: Неверный тип вероятности.
         """
-        if not GLOBALS.is_integer(self.UE_ID) or block.ue_id != self.UE_ID:
+        if not _is_feedback_integer(self.UE_ID) or block.ue_id != self.UE_ID:
             raise ValueError("Транспортный блок адресован другому UE")
         tb_id = block.tb_id
         if tb_id is None:
             raise ValueError("Для HARQ нужен исходный TTI транспортного блока")
-        if not GLOBALS.is_integer(rx_tti) or int(rx_tti) < tb_id[0]:
+        if not _is_feedback_integer(rx_tti) or int(rx_tti) < tb_id[0]:
             raise ValueError("TTI приёма должен быть целым и не раньше исходного TTI блока")
         rx_tti = int(rx_tti)
         if not block.buffer:

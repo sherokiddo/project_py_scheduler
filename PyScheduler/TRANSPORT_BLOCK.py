@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 import AMC
+import numpy as np
 from GLOBALS import BITS_PER_BYTE, is_integer
 from TRAFFIC_MODEL import Packet, QCI
 
@@ -101,7 +102,7 @@ class TransportBlock:
             value = getattr(self, name)
             if name == "tti" and value is None:
                 continue
-            if not is_integer(value) or value < 0:
+            if not is_integer(value) or isinstance(value, np.timedelta64) or value < 0:
                 raise ValueError(f"{name} должен быть неотрицательным целым числом")
             object.__setattr__(self, name, int(value))
         tbs = AMC.get_tbs_bits(self.mcs, self.rb)
