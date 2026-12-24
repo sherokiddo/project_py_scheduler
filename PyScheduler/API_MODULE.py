@@ -171,15 +171,29 @@ def _require_positive_finite(value: Any, name: str) -> None:
         raise ValueError(f"{name}: ожидалось значение > 0, получено {value!r}")
 
 
-_BITRATE_RE = re.compile(r"^\d+(\.\d+)?\s*[kmg]?bps$", re.IGNORECASE)
+def _require_finite(value: Any, name: str) -> None:
+    """Отклонить bool, не-число, NaN и inf (знак не проверяется)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}: ожидалось число, получено {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name}: ожидалось конечное число, получено {value!r}")
+
+
+_BITRATE_RE = re.compile(r"^(\d+(\.\d+)?)\s*[kmg]?bps$", re.IGNORECASE)
 
 
 def _validate_bitrate(value: Any) -> None:
-    """Проверить формат строки битрейта '<число> [k|m|g]bps'."""
-    if not isinstance(value, str) or not _BITRATE_RE.match(value.strip()):
+    """Проверить формат и значение битрейта '<число> [k|m|g]bps', число > 0."""
+    if not isinstance(value, str):
+        raise ValueError(f"bitrate: ожидалась строка, получено {value!r}")
+    match = _BITRATE_RE.match(value.strip())
+    if not match:
         raise ValueError(
             f"bitrate: ожидался формат '<число> [k|m|g]bps', получено {value!r}"
         )
+    number = float(match.group(1))
+    if number <= 0:
+        raise ValueError(f"bitrate: значение должно быть > 0, получено {number}")
 
 
 def _validate_packet_rates(value: Any) -> None:
@@ -251,6 +265,8 @@ class BSConfig:
     enable_tdl: bool = False
 
     def __post_init__(self):
+        _require_finite(self.x, "x БС")
+        _require_finite(self.y, "y БС")
         _require_positive_finite(self.height, "Высота БС")
         _require_positive_finite(self.frequency_GHz, "Частота БС")
 
@@ -281,6 +297,8 @@ class UEConfig:
             raise ValueError(
                 f"Неизвестный ue_class '{self.ue_class}'. Допустимые: {sorted(valid_classes)}"
             )
+        for name in ("x_min", "x_max", "y_min", "y_max"):
+            _require_finite(getattr(self, name), name)
         if self.x_min >= self.x_max:
             raise ValueError(f"x_min должен быть < x_max, получено {self.x_min} >= {self.x_max}")
         if self.y_min >= self.y_max:
@@ -326,8 +344,8 @@ class StatsConfig:
                 raise ValueError(
                     f"{name}='{value}' недопустим. Допустимые: {', '.join(_METRIC_LEVELS)}"
                 )
-        if not self.file_prefix:
-            raise ValueError("file_prefix не может быть пустым")
+        if not isinstance(self.file_prefix, str) or not self.file_prefix.strip():
+            raise ValueError("file_prefix должен быть непустой строкой")
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +455,10 @@ class SimulationSpec:
     traffic_profiles: Optional[List[UEProfile]] = None
 
     def __post_init__(self):
+        if self.seed is not None and (
+            isinstance(self.seed, bool) or not isinstance(self.seed, int)
+        ):
+            raise ValueError(f"seed: ожидалось целое число или None, получено {self.seed!r}")
         _require_positive_int(self.duration, "Длительность симуляции")
         _require_positive_int(self.update_interval, "Интервал обновления")
         _require_positive_int(self.mobility_interval, "Интервал мобильности")
