@@ -376,6 +376,9 @@ class TrafficConfig:
     packet_rates: Optional[List[float]] = None
 
     def __post_init__(self):
+        # Список сделал бы замороженный конфиг мутабельным изнутри.
+        if self.packet_rates is not None and isinstance(self.packet_rates, list):
+            object.__setattr__(self, "packet_rates", tuple(self.packet_rates))
         _validate_traffic_model(self.model_type, self)
 
 
@@ -401,6 +404,9 @@ class BearerProfile:
         _require_positive_int(self.qci, "QCI")
         if not 1 <= self.qci <= 9:
             raise ValueError(f"QCI должен быть от 1 до 9, получено {self.qci}")
+        # Список сделал бы замороженный профиль мутабельным изнутри.
+        if self.packet_rates is not None and isinstance(self.packet_rates, list):
+            object.__setattr__(self, "packet_rates", tuple(self.packet_rates))
         _validate_traffic_model(self.model_type, self)
 
 
@@ -487,6 +493,9 @@ class SimulationSpec:
                 )
 
         if self.traffic_profiles is not None:
+            # Список сделал бы замороженный спек мутабельным изнутри.
+            if isinstance(self.traffic_profiles, list):
+                object.__setattr__(self, "traffic_profiles", tuple(self.traffic_profiles))
             self._validate_traffic_profiles()
 
     def _validate_traffic_profiles(self) -> None:
