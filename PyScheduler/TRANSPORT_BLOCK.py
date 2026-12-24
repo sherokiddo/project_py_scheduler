@@ -94,9 +94,16 @@ class TransportBlock:
         также вместимость блока.
 
         Raises:
-            ValueError: Некорректное назначение, отрицательный overhead,
+            ValueError: Некорректный UE ID, HARQ ID, TTI, назначение, overhead,
                 недопустимый сегмент или превышение размера TB.
         """
+        for name in ("ue_id", "harq_id", "tti"):
+            value = getattr(self, name)
+            if name == "tti" and value is None:
+                continue
+            if not is_integer(value) or value < 0:
+                raise ValueError(f"{name} должен быть неотрицательным целым числом")
+            object.__setattr__(self, name, int(value))
         tbs = AMC.get_tbs_bits(self.mcs, self.rb)
         object.__setattr__(self, "tbs", tbs)
         if not is_integer(self.overhead_bytes) or self.overhead_bytes < 0:
