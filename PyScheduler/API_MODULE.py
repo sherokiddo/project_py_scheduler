@@ -202,6 +202,12 @@ def _validate_packet_rates(value: Any) -> None:
         raise ValueError(
             f"packet_rates: ожидался непустой список чисел, получено {value!r}"
         )
+    # MMPP без переходной матрицы поддерживает только 1 или 3 состояния.
+    # Когда переходная матрица станет конфигурируемой, ограничение снимается.
+    if len(value) not in (1, 3):
+        raise ValueError(
+            f"packet_rates: MMPP поддерживает 1 или 3 состояния, получено {len(value)}"
+        )
     for rate in value:
         if isinstance(rate, bool) or not isinstance(rate, (int, float)):
             raise ValueError(f"packet_rates: ожидалось число, получено {rate!r}")
