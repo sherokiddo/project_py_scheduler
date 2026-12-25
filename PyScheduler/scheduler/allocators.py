@@ -403,9 +403,7 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
             return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
         total_rbg = _total_rbgs(views.grid)
-        eligible_id_map = {ue["UE_ID"]: idx for idx, ue in enumerate(eligible_ues)}
         ue_index = state.get_rr_rbg_offset()
-        last_served_idx = -1
         remaining_buffer = {
             user["UE_ID"]: GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0))
             for user in ues_with_pdcch
@@ -441,11 +439,15 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
             capacity_bits[ue_id] = capacity_bits.get(ue_id, 0) + rbg_capacity
             served_in_round.add(ue_id)
             ue_index += 1
-            last_served_idx = eligible_id_map.get(ue_id, -1)
 
-        state.set_rr_rbg_offset(ue_index % num_ues)
-        if last_served_idx >= 0 and len(eligible_ues) > 0:
-            state.set_rr_ue_offset((last_served_idx + 1) % len(eligible_ues))
+        _finalize_rr_state(
+            ues_with_pdcch,
+            eligible_ues,
+            allocation,
+            ue_index,
+            views.prioritized_count,
+            state,
+        )
 
         if views.verbose:
             allocated_ues = sum(1 for rbs in allocation.values() if len(rbs) > 0)
@@ -480,7 +482,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
         if not ues_with_pdcch:
             return AllocationResult(allocation, capacity_bits)
 
-        remaining_buffer = {u['UE_ID']: GLOBALS.bytes_to_bits(u.get('bs_buffer_size', 0)) for u in ues_with_pdcch}
+        remaining_flow_buffer: Dict[Tuple[int, int, int], int] = {}
 
         gbr_groups = {}
         non_gbr_groups = {}
@@ -504,9 +506,14 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                 target_group = gbr_groups if is_gbr else non_gbr_groups
                 target_group.setdefault(group, []).append(flow)
                 hol_delays[flow] = hol_delay
+                remaining_flow_buffer[flow] = GLOBALS.bytes_to_bits(
+                    buffer_status.buffer_size
+                )
 
         for rbg_idx in range(_total_rbgs(views.grid)):
-            if all(buf <= 0 for buf in remaining_buffer.values()):
+            if not gbr_groups and not non_gbr_groups:
+                break
+            if all(buf <= 0 for buf in remaining_flow_buffer.values()):
                 break
 
             rb_indices = views.grid.rbg_indices(rbg_idx)
@@ -577,7 +584,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                     best_flow_user = (ue_id, qci, lcid)
                     best_user_cqi = cqi
 
-            best_ue_id, qci, _ = best_flow_user
+            best_ue_id, qci, best_lcid = best_flow_user
             if best_ue_id is None:
                 continue
 
@@ -589,19 +596,23 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
 
             bits_per_rb = views.amc.bits_per_rb(best_user_cqi)
             allocated_rbs_size = rbg_width * bits_per_rb
-            remaining_buffer[best_ue_id] = max(0, remaining_buffer[best_ue_id] - allocated_rbs_size)
+            remaining_flow_buffer[best_flow_user] = max(
+                0, remaining_flow_buffer[best_flow_user] - allocated_rbs_size
+            )
             capacity_bits[best_ue_id] = (
                 capacity_bits.get(best_ue_id, 0) + allocated_rbs_size
             )
 
-            if remaining_buffer[best_ue_id] <= 0:
-                # UE может иметь несколько LC в разных HOL-группах.
-                # После исчерпания общего бюджета не оставлять его в других группах.
-                for groups in (gbr_groups, non_gbr_groups):
-                    for group in list(groups):
-                        groups[group] = [flow for flow in groups[group] if flow[0] != best_ue_id]
-                        if not groups[group]:
-                            del groups[group]
+            if remaining_flow_buffer[best_flow_user] <= 0:
+                group_flows = [
+                    flow
+                    for flow in selected_group_map[max_group]
+                    if flow != best_flow_user
+                ]
+                if group_flows:
+                    selected_group_map[max_group] = group_flows
+                else:
+                    del selected_group_map[max_group]
 
         return AllocationResult(allocation, capacity_bits)
 

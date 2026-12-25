@@ -429,12 +429,24 @@ class RES_GRID_LTE:
 
     def ALLOCATE_RBG(self, tti: int, rbg_idx: int, UE_ID: int) -> bool:
         rb_indices = self.GET_RBG_INDICES(rbg_idx)
-        for slot in [0, 1]:
-            slot_id = f"sub_{tti%10}_slot_{slot}"
-            for freq in rb_indices:
-                if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
-                    self.RELEASE_RBG(tti, rbg_idx)
-                    return False
+        if not rb_indices:
+            return False
+        targets = [
+            (f"sub_{tti % 10}_slot_{slot}", freq)
+            for slot in (0, 1)
+            for freq in rb_indices
+        ]
+        for slot_id, freq in targets:
+            rb = self.GET_RB(tti, slot_id, freq)
+            if rb is None or not rb.CHCK_RB():
+                return False
+        allocated = []
+        for slot_id, freq in targets:
+            if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
+                for prev_slot_id, prev_freq in allocated:
+                    self.RELEASE_RB(tti, prev_slot_id, prev_freq)
+                return False
+            allocated.append((slot_id, freq))
         return True
 
     def RELEASE_RBG(self, tti: int, rbg_idx: int) -> bool:
