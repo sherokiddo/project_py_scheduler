@@ -88,3 +88,8 @@ class ISimulationRunner(ABC):
     def get_qos_preset(self) -> List[Dict]:
         """Структура bearer-пресета для сценария qos."""
         ...
+
+    @abstractmethod
+    def get_last_exported_files(self) -> List[str]:
+        """Список фактически экспортированных файлов последнего прогона."""
+        ...

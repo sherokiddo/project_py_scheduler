@@ -86,6 +86,7 @@ class SimulationRunner(ISimulationRunner):
 
     def __init__(self, sm_factory: Callable[[], SimulationManager] = SimulationManager):
         self._sm_factory = sm_factory
+        self._last_exported_files: List[str] = []
 
     def run(self, spec: "SimulationSpec") -> str:
         """Собрать сценарий, запустить симуляцию, вернуть file_prefix."""
@@ -126,7 +127,11 @@ class SimulationRunner(ISimulationRunner):
         #    enable_verbose_log избыточен и дублировал флаг.
         sm.start_simulation()
 
-        # 6. Префикс для API
+        # 6. Список фактически экспортированных файлов (принадлежность
+        #    текущему прогону, #85).
+        self._last_exported_files = list(getattr(sm, "exported_stats_files", []))
+
+        # 7. Префикс для API
         return spec.stats.file_prefix
 
     def _setup_seed_and_map(self, spec: "SimulationSpec") -> None:
@@ -313,6 +318,10 @@ class SimulationRunner(ISimulationRunner):
     # ==================================================================
     # СПРАВОЧНИКИ ДЛЯ API
     # ==================================================================
+
+    def get_last_exported_files(self) -> List[str]:
+        """Список фактически экспортированных файлов последнего прогона."""
+        return list(self._last_exported_files)
 
     def list_scenarios(self) -> List[str]:
         """Сценарии, которые умеет собирать раннер."""

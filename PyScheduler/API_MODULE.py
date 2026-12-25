@@ -686,9 +686,13 @@ class SimulationAPI(ISimulationAPI):
             detailed_csv_path = None
             qos_csv_path = None
         else:
-            csv_path = _existing(f"{file_prefix}.csv")
-            detailed_csv_path = _existing(f"{file_prefix}_detailed.csv")
-            qos_csv_path = _existing(f"{file_prefix}_qos.csv")
+            # Принадлежность файлов текущему прогону (#85): берём только те
+            # файлы, которые фактически экспортировал StatsManager в этом
+            # прогоне, а не ищем на диске по префиксу.
+            exported = runner.get_last_exported_files()
+            csv_path = _find_exported(exported, f"{file_prefix}.csv")
+            detailed_csv_path = _find_exported(exported, f"{file_prefix}_detailed.csv")
+            qos_csv_path = _find_exported(exported, f"{file_prefix}_qos.csv")
 
         metrics = _parse_stats_files(csv_path)
 
@@ -836,9 +840,17 @@ class SimulationAPI(ISimulationAPI):
 # 5. ПАРСИНГ ФАЙЛОВ
 # ==============================================================================
 
-def _existing(path: str) -> Optional[str]:
-    """Вернуть путь, если файл существует, иначе None."""
-    return path if Path(path).exists() else None
+def _find_exported(exported: List[str], filename: str) -> Optional[str]:
+    """Найти файл среди фактически экспортированных в последнем прогоне.
+
+    Ищем по точному совпадению имени, а не по суффиксу, чтобы не спутать
+    'sim_stats.csv' с чужим 'other_sim_stats.csv'. Файл из списка экспорта
+    гарантированно принадлежит текущему прогону.
+    """
+    for path in exported:
+        if Path(path).name == filename:
+            return path
+    return None
 
 
 def _usable_channel_models(registry: List[str]) -> List[str]:
