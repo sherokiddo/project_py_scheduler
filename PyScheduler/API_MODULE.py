@@ -155,6 +155,10 @@ import re
 
 from ISimulationRunner import ISimulationRunner, TRAFFIC_MODEL_PARAMS, SCENARIOS
 
+# GLOBALS содержит константы стандарта LTE (единый источник правды, #81).
+# Модуль не тянет тяжёлых зависимостей, поэтому изоляция от ядра сохраняется.
+import GLOBALS
+
 # ==============================================================================
 # 1. КОНФИГИ (ВХОД)
 # ==============================================================================
@@ -288,15 +292,12 @@ class BSConfig:
         _require_positive_finite(self.height, "Высота БС")
         _require_positive_finite(self.frequency_GHz, "Частота БС")
 
-        # Дублирование констант из PDCCHManager._validate_parameters.
-        # Устраняется в задаче #81 (вынос в GLOBALS).
-        valid_bandwidths = {1.4, 3, 5, 10, 15, 20}
-        if self.bandwidth not in valid_bandwidths:
+        if self.bandwidth not in GLOBALS.LTE_VALID_BANDWIDTHS:
             raise ValueError(
-                f"bandwidth должен быть одной из LTE-полос {sorted(valid_bandwidths)}, "
+                f"bandwidth должен быть одной из LTE-полос "
+                f"{sorted(GLOBALS.LTE_VALID_BANDWIDTHS)}, "
                 f"получено {self.bandwidth}"
             )
-
 
 @dataclass(frozen=True, slots=True)
 class UEConfig:
@@ -732,18 +733,28 @@ class SimulationAPI(ISimulationAPI):
                 f"(сценарий 'qos'), но задан сценарий 'simple'."
             )
 
-        # pcfich зависит от полосы. Для 1.4 МГц _validate_parameters допускает
-        # 2/3/4, но CCE_TABLE не содержит ключа (1.4, 4), поэтому реально
-        # работают только 2/3. Противоречие ядра учтено в #81.
-        if spec.bs.bandwidth == 1.4:
-            valid_pcfich = {2, 3}
-        else:
-            valid_pcfich = {1, 2, 3}
+        # pcfich зависит от полосы. Правило берётся из GLOBALS (единый
+        # источник правды, #81).
+        valid_pcfich = GLOBALS.LTE_PCFICH_BY_BANDWIDTH[spec.bs.bandwidth]
         if spec.scheduler.pcfich not in valid_pcfich:
             errors.append(
                 f"pcfich={spec.scheduler.pcfich} недопустим для bandwidth="
                 f"{spec.bs.bandwidth}. Допустимые: {sorted(valid_pcfich)}."
             )
+
+        # Верхняя граница max_dl_cce_allowance: не должна превышать total_cce,
+        # вычисленный из GLOBALS.LTE_CCE_TABLE. Проверяем только если сочетание
+        # (полоса, пчфич) валидно — иначе ошибка уже добавлена выше.
+        if spec.scheduler.max_dl_cce_allowance is not None:
+            cce_key = (spec.bs.bandwidth, spec.scheduler.pcfich)
+            if cce_key in GLOBALS.LTE_CCE_TABLE:
+                total_cce = GLOBALS.LTE_CCE_TABLE[cce_key]
+                if spec.scheduler.max_dl_cce_allowance > total_cce:
+                    errors.append(
+                        f"max_dl_cce_allowance={spec.scheduler.max_dl_cce_allowance} "
+                        f"превышает total_cce={total_cce} для "
+                        f"bandwidth={spec.bs.bandwidth}, pcfich={spec.scheduler.pcfich}."
+                    )
 
         # Списки берём у переданного раннера (того, что выполнит прогон),
         # но применяем ту же политику фильтрации, что и в публичных list_*.
