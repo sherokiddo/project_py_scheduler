@@ -480,10 +480,14 @@ class SimulationSpec:
     traffic_profiles: Optional[List[UEProfile]] = None
 
     def __post_init__(self):
-        if self.seed is not None and (
-            isinstance(self.seed, bool) or not isinstance(self.seed, int)
-        ):
-            raise ValueError(f"seed: ожидалось целое число или None, получено {self.seed!r}")
+        if self.seed is not None:
+            if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+                raise ValueError(f"seed: ожидалось целое число или None, получено {self.seed!r}")
+            # Диапазон согласован с контрактом np.random.seed: [0, 2**32).
+            if not 0 <= self.seed < 2**32:
+                raise ValueError(
+                    f"seed должен быть в диапазоне [0, 2**32), получено {self.seed}"
+                )
         _require_positive_int(self.duration, "Длительность симуляции")
         _require_positive_int(self.update_interval, "Интервал обновления")
         _require_positive_int(self.mobility_interval, "Интервал мобильности")
