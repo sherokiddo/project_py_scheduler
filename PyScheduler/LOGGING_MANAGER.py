@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import sys
 import threading
@@ -113,6 +114,52 @@ def _safe_stderr_write(message: str) -> None:
         stream.flush()
     except Exception:
         pass
+
+
+def _canonical_file_key(path: Path) -> str:
+    """Канонический ключ пути лог-файла с учётом регистра ОС и симлинков."""
+    return os.path.normcase(os.fspath(path.resolve()))
+
+
+def _attach_handlers_cow(
+    logger: logging.Logger,
+    new_handlers: list[logging.Handler],
+) -> None:
+    """
+    Атомарно добавить handlers через copy-on-write списка `logger.handlers`.
+
+    Не мутирует существующий список на месте, чтобы не ломать конкурентный
+    обход `for hdlr in c.handlers` в `logging.Logger.callHandlers()`.
+    """
+    logging._acquireLock()
+    try:
+        updated = list(logger.handlers)
+        for h in new_handlers:
+            if h not in updated:
+                updated.append(h)
+        logger.handlers = updated
+    finally:
+        logging._releaseLock()
+
+
+def _detach_handlers_cow(
+    logger: logging.Logger,
+    to_remove: list[logging.Handler],
+) -> None:
+    """
+    Атомарно снять handlers через copy-on-write списка `logger.handlers`.
+
+    В stdlib `Logger.removeHandler()` делает `self.handlers.remove(hdlr)` на месте,
+    из-за чего параллельный поток внутри `Logger.callHandlers()` сдвигает индекс
+    итератора и может пропустить следующий handler активной соседней сессии.
+    Замена ссылки на новый список полностью устраняет потерю записи.
+    """
+    remove_set = set(to_remove)
+    logging._acquireLock()
+    try:
+        logger.handlers = [h for h in logger.handlers if h not in remove_set]
+    finally:
+        logging._releaseLock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,15 +280,44 @@ class RunIdFilter(logging.Filter):
         self,
         run_id: str,
         *,
-        effective_levels: Mapping[str, int] | None = None,
+        effective_levels: Mapping[str, int | str] | None = None,
         base_level: int = logging.NOTSET,
     ) -> None:
         super().__init__()
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("run_id должен быть непустой строкой")
         self.run_id = run_id.strip()
-        self._effective_levels = dict(effective_levels) if effective_levels else {}
+
+        normalized_levels: dict[str, int] = {}
+        if effective_levels:
+            for mod_name, lvl_val in effective_levels.items():
+                full_target = _normalize_logger_name(mod_name)
+                if isinstance(lvl_val, str):
+                    _, numeric_lvl = _parse_level(
+                        lvl_val, f"effective_levels[{mod_name!r}]"
+                    )
+                elif not isinstance(lvl_val, bool) and isinstance(lvl_val, int):
+                    numeric_lvl = lvl_val
+                else:
+                    raise ValueError(
+                        f"effective_levels[{mod_name!r}]: ожидался int или имя уровня, "
+                        f"получено {lvl_val!r}"
+                    )
+                prev_lvl = normalized_levels.get(full_target)
+                if prev_lvl is not None and prev_lvl != numeric_lvl:
+                    raise ValueError(
+                        f"Конфликтующие уровни для логгера '{full_target}' "
+                        f"в effective_levels: {prev_lvl} vs {numeric_lvl}"
+                    )
+                normalized_levels[full_target] = numeric_lvl
+
+        self._effective_levels = normalized_levels
         self._base_level = base_level
+        self._active = True
+
+    def deactivate(self) -> None:
+        """Отключить приём новых записей при закрытии сессии."""
+        self._active = False
 
     def _required_level_for(self, logger_name: str) -> int:
         if not self._effective_levels:
@@ -257,6 +333,8 @@ class RunIdFilter(logging.Filter):
         return self._base_level
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if not self._active:
+            return False
         rec_run_id = getattr(record, "run_id", None)
         if rec_run_id in (None, ""):
             if len(_ACTIVE_SESSIONS) > 1:
@@ -331,6 +409,7 @@ class _TqdmStreamHandler(logging.StreamHandler):
     ) -> None:
         super().__init__(stream if stream is not None else sys.stderr)
         self._use_tqdm = use_tqdm
+        self._closed_by_session = False
 
     def _should_use_tqdm(self) -> bool:
         if not self._use_tqdm or _tqdm is None or self.stream is None:
@@ -339,6 +418,8 @@ class _TqdmStreamHandler(logging.StreamHandler):
         return bool(callable(isatty) and isatty())
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self._closed_by_session:
+            return
         if self._should_use_tqdm():
             try:
                 msg = self.format(record)
@@ -350,6 +431,14 @@ class _TqdmStreamHandler(logging.StreamHandler):
                 self.handleError(record)
             return
         super().emit(record)
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._closed_by_session = True
+            super().close()
+        finally:
+            self.release()
 
 
 class _RunFileHandler(logging.FileHandler):
@@ -365,11 +454,20 @@ class _RunFileHandler(logging.FileHandler):
         super().__init__(filename, mode=mode, encoding="utf-8")
         self._on_write_error = on_write_error
         self._degraded = False
+        self._closed_by_session = False
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self._degraded:
+        if self._degraded or self._closed_by_session:
             return
         super().emit(record)
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._closed_by_session = True
+            super().close()
+        finally:
+            self.release()
 
     def handleError(self, record: logging.LogRecord) -> None:
         _, exc, _ = sys.exc_info()
@@ -465,7 +563,14 @@ def _recompute_logger_levels_locked() -> None:
 
 
 class RunLoggingSession:
-    """Владеет handlers конкретного прогона; поддерживает context manager."""
+    """
+    Владеет handlers конкретного прогона; поддерживает context manager.
+
+    Атрибут `log_file_path` содержит путь к открытому лог-файлу сессии (`None`,
+    если файловый вывод выключен или файл не удалось открыть на старте). При
+    деградации записи посреди прогона `file_logging_active` становится `False`,
+    а `log_file_path` сохраняет путь к уже созданному файлу для диагностики.
+    """
 
     def __init__(
         self,
@@ -474,8 +579,10 @@ class RunLoggingSession:
         config: LoggingConfig,
         root_logger: logging.Logger,
         handlers: list[logging.Handler],
+        run_filter: RunIdFilter,
         file_logging_active: bool,
         log_file_path: Path | None,
+        active_file_key: str | None = None,
     ) -> None:
         self.run_context = run_context
         self.config = config
@@ -484,9 +591,12 @@ class RunLoggingSession:
         self.last_file_error: Exception | None = None
         self._root_logger = root_logger
         self._handlers = list(handlers)
+        self._run_filter = run_filter
+        self._active_file_key: str | None = active_file_key
         self._closed = False
 
     def _mark_file_degraded(self, exc: Exception | None = None) -> None:
+        # log_file_path намеренно сохраняется для диагностики частично записанного файла.
         self.file_logging_active = False
         if exc is not None:
             self.last_file_error = exc
@@ -512,21 +622,13 @@ class RunLoggingSession:
             if self._closed:
                 return
             self._closed = True
+            self._run_filter.deactivate()
 
-            for handler in self._handlers:
-                try:
-                    handler.flush()
-                except Exception:
-                    pass
-                try:
-                    self._root_logger.removeHandler(handler)
-                except Exception:
-                    pass
-                try:
-                    handler.close()
-                except Exception:
-                    pass
+            handlers_to_close = list(self._handlers)
             self._handlers.clear()
+            self._active_file_key = None
+
+            _detach_handlers_cow(self._root_logger, handlers_to_close)
 
             if self in _ACTIVE_SESSIONS:
                 _ACTIVE_SESSIONS.remove(self)
@@ -541,6 +643,16 @@ class RunLoggingSession:
                     _BASELINE_PROPAGATE = None
             else:
                 _recompute_logger_levels_locked()
+
+            for handler in handlers_to_close:
+                try:
+                    handler.flush()
+                except Exception:
+                    pass
+                try:
+                    handler.close()
+                except Exception:
+                    pass
 
     def __enter__(self) -> "RunLoggingSession":
         return self
@@ -604,12 +716,39 @@ def configure_run_logging(
             config=config,
             root_logger=root_logger,
             handlers=handlers,
+            run_filter=run_filter,
             file_logging_active=False,
             log_file_path=None,
         )
 
         file_open_error: Exception | None = None
+        active_file_key: str | None = None
         if config.file_enabled:
+            if run_context.output_dir is not None:
+                candidate_path = run_context.output_dir / config.log_filename
+                candidate_key = _canonical_file_key(candidate_path)
+                conflict = next(
+                    (
+                        s
+                        for s in _ACTIVE_SESSIONS
+                        if s._active_file_key is not None
+                        and s._active_file_key == candidate_key
+                    ),
+                    None,
+                )
+                if conflict is not None:
+                    for h in handlers:
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+                    raise ValueError(
+                        f"Конфликт пути лог-файла: '{candidate_path}' уже открыт "
+                        f"активной сессией run_id={conflict.run_context.run_id!r}. "
+                        f"Каждый активный прогон должен использовать уникальный "
+                        f"output_dir или log_filename."
+                    )
+
             try:
                 if run_context.output_dir is None:
                     raise ValueError(
@@ -617,6 +756,26 @@ def configure_run_logging(
                     )
                 log_file_path = run_context.output_dir / config.log_filename
                 log_file_path.parent.mkdir(parents=True, exist_ok=True)
+                resolved_key = _canonical_file_key(log_file_path)
+                conflict_after_mkdir = next(
+                    (
+                        s
+                        for s in _ACTIVE_SESSIONS
+                        if s._active_file_key is not None
+                        and s._active_file_key == resolved_key
+                    ),
+                    None,
+                )
+                if conflict_after_mkdir is not None:
+                    for h in handlers:
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+                    raise ValueError(
+                        f"Конфликт пути лог-файла: '{log_file_path}' уже открыт "
+                        f"активной сессией run_id={conflict_after_mkdir.run_context.run_id!r}."
+                    )
                 file_handler = _RunFileHandler(
                     log_file_path,
                     mode=_FILE_MODES[config.file_mode],
@@ -627,6 +786,19 @@ def configure_run_logging(
                 file_handler.addFilter(run_filter)
                 handlers.append(file_handler)
                 file_logging_active = True
+                active_file_key = resolved_key
+            except ValueError as exc:
+                if "Конфликт пути лог-файла" in str(exc):
+                    raise
+                file_open_error = exc
+                session.last_file_error = exc
+                if config.on_file_error == "fail_start":
+                    for h in handlers:
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+                    raise
             except Exception as exc:
                 file_open_error = exc
                 session.last_file_error = exc
@@ -646,6 +818,7 @@ def configure_run_logging(
         session._handlers = list(handlers)
         session.file_logging_active = file_logging_active
         session.log_file_path = log_file_path if file_logging_active else None
+        session._active_file_key = active_file_key
 
         if _BASELINE_PROPAGATE is None:
             _BASELINE_PROPAGATE = root_logger.propagate
@@ -670,9 +843,7 @@ def configure_run_logging(
 
         _ACTIVE_SESSIONS.append(session)
         _recompute_logger_levels_locked()
-
-        for h in handlers:
-            root_logger.addHandler(h)
+        _attach_handlers_cow(root_logger, handlers)
 
     if file_open_error is not None and config.on_file_error == "console_only":
         if console_handler is not None:

@@ -160,11 +160,72 @@ except Exception:
 
 ---
 
-## 3. Инструкция для владельцев точек запуска (`SimulationManager`, `Runner`, `CLI`)
+## 3. Инструкция для владельцев точек запуска (`Runner`, `CLI`, автономные скрипты)
 
-Точка запуска — **единственный** владелец лог-сессии. Она создаёт сессию **до** инициализации/валидации моделей и гарантированно закрывает её через контекстный менеджер `with` (или в `finally`).
+Точка сборки прогона — **единственный** владелец лог-сессии. Она создаёт сессию **до** инициализации/валидации моделей ядра и гарантированно закрывает её через контекстный менеджер `with` (или в `finally`).
 
-### 3.1. Базовый запуск прогона
+### 3.1. Сквозной сценарий `CLI → SimulationAPI → SimulationRunner → SimulationManager`
+
+В целевой архитектуре симулятора (в связке с единым контекстом прогона `#87`) роли распределены строго по слоям:
+
+```mermaid
+sequenceDiagram
+    participant CLI as CLI / FastAPI / Batch
+    participant API as SimulationAPI
+    participant RUN as SimulationRunner (Composition Root)
+    participant LOG as LOGGING_MANAGER
+    participant SM as SimulationManager + Core + StatsManager
+
+    CLI->>API: run(spec)
+    API->>API: validate(spec)
+    API->>RUN: runner.run(spec)
+    Note over RUN: Формирует/принимает единый<br/>run_id и output_dir прогона (#87)
+    RUN->>LOG: with configure_run_logging(log_cfg, RunContext(run_id, output_dir))
+    activate LOG
+    RUN->>SM: Сборка BS, UE, Grid, Scheduler,<br/>StatsManager(output_dir), set_sim_config(...)
+    RUN->>SM: sm.start_simulation() (передаёт run_id)
+    SM-->>LOG: logging.getLogger("pyscheduler.*") с extra={"run_id": run_id, "tti": tti}
+    SM-->>RUN: Экспорт CSV/JSON в тот же output_dir
+    RUN->>LOG: Выход из `with` -> session.close()
+    deactivate LOG
+    RUN-->>API: Артефакты прогона (run_id, output_dir, файлы)
+    API-->>CLI: SimulationResult
+```
+
+| Вопрос контракта | Правило |
+| :--- | :--- |
+| **Кто открывает и закрывает сессию?** | **`SimulationRunner`** внутри `runner.run(spec)` оборачивает сборку графа объектов ядра и `sm.start_simulation()` в `with configure_run_logging(...):` *(при прямом запуске `SimulationManager` из standalone-скрипта без API/Runner сессию открывает сам скрипт)*. Ни `SimulationAPI`, ни `SimulationManager`, ни доменные модели handlers не навешивают и не закрывают. |
+| **Откуда берутся `run_id` и `output_dir`?** | Передаются извне (от CLI / batch-оркестратора через конфиг/контекст прогона `#87`) либо генерируются в `SimulationRunner`, если не заданы явно. Один и тот же `(run_id, output_dir)` передаётся в `RunContext` логирования и в `StatisticsConfig(output_dir=...)` `StatsManager`, чтобы `simulation.log` и таблицы `*.csv`/`*.json` однозначно ссылались на один прогон. |
+| **Кто гарантирует уникальность путей в batch-запуске?** | **Оркестратор / `Runner`** обязан выделять каждому прогону собственный `output_dir` (например, `results/<run_id>/`) или уникальный `log_filename`. На уровне процесса `LOGGING_MANAGER` дополнительно блокирует коллизии путей между активными сессиями (см. §3.3). |
+
+```python
+from pathlib import Path
+from LOGGING_MANAGER import LoggingConfig, RunContext, configure_run_logging
+
+
+class SimulationRunner:
+    def run(self, spec, *, run_id: str = "run_001", output_dir: Path | None = None):
+        target_dir = output_dir or (Path("results") / run_id)
+        run_ctx = RunContext(run_id=run_id, output_dir=target_dir)
+        log_cfg = LoggingConfig(
+            console_level="INFO",
+            file_level="DEBUG",
+            module_levels={"scheduler": "DEBUG", "channel": "WARNING"},
+        )
+
+        # Сессия открывается ДО сборки БС/UE/Планировщика и закрывается автоматически
+        with configure_run_logging(log_cfg, run_ctx) as log_session:
+            sim_log = log_session.get_adapter("sim", tti=None)
+            sim_log.info("Assembling simulation graph", extra={"event_code": "SIM_INIT"})
+
+            # StatsManager получает тот же target_dir, что и RunContext логирования
+            sm = self._assemble_simulation_manager(spec, output_dir=target_dir, run_id=run_id)
+            sm.start_simulation()
+
+            sim_log.info("Simulation completed", extra={"event_code": "SIM_DONE"})
+```
+
+### 3.2. Автономный запуск (без `API` / `Runner`)
 
 ```python
 from pathlib import Path
@@ -204,10 +265,18 @@ with configure_run_logging(log_cfg, run_ctx) as log_session:
 # На выходе из `with` handlers сессии автоматически делают flush(), закрываются и снимаются.
 ```
 
-### 3.2. Полезные свойства `RunLoggingSession`
+### 3.3. Гарантии конкурентных сессий и контракт `file_mode` (`create_new` / `overwrite` / `append`)
 
-* `log_session.file_logging_active: bool` — `True`, если запись в файл активна; становится `False` при стартовой деградации (`on_file_error="console_only"`) или при ошибке диска посреди прогона.
-* `log_session.log_file_path: Path | None` — путь к открытому лог-файлу (или `None`, если файловый вывод выключен/деградировал).
+* **Изоляция конкурентных сессий в одном процессе:** допускается одновременная работа нескольких сессий с **разными `run_id`** и **разными целевыми лог-файлами**. Снятие handlers при `session_A.close()` выполняется атомарно через замену списка (copy-on-write), поэтому параллельная запись в `session_B` не теряет сообщения в момент закрытия `session_A`.
+* **Запрет разделения одного лог-файла между активными прогонами:** один открытый лог-файл принадлежит ровно одной активной сессии. Если при живой сессии `A` запускается сессия `B` (даже с другим `run_id`), указывающая на тот же канонический путь файла, `configure_run_logging` немедленно выбрасывает `ValueError` **до** открытия файла на диске:
+  * `file_mode="overwrite"` **не затрёт** лог ещё идущего прогона `A`;
+  * `file_mode="append"` **не смешает** строки двух параллельных прогонов в один файл;
+  * после вызова `session_A.close()` путь освобождается, и следующий **последовательный** прогон может штатно использовать `overwrite` (перезаписать файл) или `append` (дописать в конец), тогда как `create_new` по-прежнему защитит существующий файл через `FileExistsError`.
+
+### 3.4. Полезные свойства `RunLoggingSession`
+
+* `log_session.file_logging_active: bool` — `True`, если запись в файл активна; становится `False` при выключенном файле, стартовой деградации (`on_file_error="console_only"`) или при ошибке диска посреди прогона.
+* `log_session.log_file_path: Path | None` — путь к открытому лог-файлу (`None`, если `file_enabled=False` или файл не удалось открыть на старте; при деградации записи **посреди прогона** путь к уже созданному файлу сохраняется для диагностики, а активность проверяется по `file_logging_active`).
 * `log_session.last_file_error: Exception | None` — сохранённое исключение I/O при деградации файлового вывода.
 * `log_session.get_adapter(logger_name, *, tti=None)` — возвращает `LoggerAdapter`, автоматически подставляющий `run_id` этой сессии и `tti` (принимает как короткое имя `"scheduler"`, так и полное `"pyscheduler.scheduler"`).
 
@@ -229,6 +298,8 @@ def test_scheduler_logs_warning_on_stale_cqi(caplog):
     assert len(records) == 1
     assert records[0].ue_id == 3
 ```
+
+> **Важно для интеграционных тестов поверх `configure_run_logging`:** активная сессия выставляет `pyscheduler.propagate = False` (чтобы изолировать симулятор от root logger), поэтому стандартный `caplog` (подключённый к root logger) во время активной сессии записи не увидит. В интеграционных тестах с `configure_run_logging` проверяйте вывод через `console_stream=io.StringIO()` или чтение файла `output_dir / config.log_filename` (после выхода из `with`, `propagate` восстанавливается автоматически).
 
 ---
 
