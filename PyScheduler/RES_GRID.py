@@ -387,14 +387,22 @@ class RES_GRID_LTE:
         return False
     
     def ALLOCATE_RB_PAIR(self, tti: int, freq_idx: int, UE_ID: int) -> bool:
-        subframe = tti % 10
-        success = True
-        for slot in [0, 1]:
-            slot_id = f"sub_{subframe}_slot_{slot}"
-            if not self.ALLOCATE_RB(tti, slot_id, freq_idx, UE_ID):
-                success = False
-                self.RELEASE_RB(tti, slot_id, freq_idx)
-        return success
+        targets = [
+            (f"sub_{tti % 10}_slot_{slot}", freq_idx)
+            for slot in (0, 1)
+        ]
+        for slot_id, freq in targets:
+            rb = self.GET_RB(tti, slot_id, freq)
+            if rb is None or not rb.CHCK_RB():
+                return False
+        allocated = []
+        for slot_id, freq in targets:
+            if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
+                for prev_slot_id, prev_freq in allocated:
+                    self.RELEASE_RB(tti, prev_slot_id, prev_freq)
+                return False
+            allocated.append((slot_id, freq))
+        return True
     
     def RELEASE_RB(self, tti: int, slot_id: str, freq_idx: int) -> bool:
         rb = self.GET_RB(tti, slot_id, freq_idx)
@@ -429,12 +437,24 @@ class RES_GRID_LTE:
 
     def ALLOCATE_RBG(self, tti: int, rbg_idx: int, UE_ID: int) -> bool:
         rb_indices = self.GET_RBG_INDICES(rbg_idx)
-        for slot in [0, 1]:
-            slot_id = f"sub_{tti%10}_slot_{slot}"
-            for freq in rb_indices:
-                if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
-                    self.RELEASE_RBG(tti, rbg_idx)
-                    return False
+        if not rb_indices:
+            return False
+        targets = [
+            (f"sub_{tti % 10}_slot_{slot}", freq)
+            for slot in (0, 1)
+            for freq in rb_indices
+        ]
+        for slot_id, freq in targets:
+            rb = self.GET_RB(tti, slot_id, freq)
+            if rb is None or not rb.CHCK_RB():
+                return False
+        allocated = []
+        for slot_id, freq in targets:
+            if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
+                for prev_slot_id, prev_freq in allocated:
+                    self.RELEASE_RB(tti, prev_slot_id, prev_freq)
+                return False
+            allocated.append((slot_id, freq))
         return True
 
     def RELEASE_RBG(self, tti: int, rbg_idx: int) -> bool:
