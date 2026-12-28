@@ -1,7 +1,7 @@
 """Стратегии для SchedulerInterface.create в порядке регистрации."""
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional
 
 from .allocators import (
     BasicQosAwareAllocator,
@@ -13,6 +13,7 @@ from .allocators import (
     RRCyclicAllocator,
     TDGreedyAllocator,
 )
+from .contracts import ResourceAllocator
 from .policies import QosMultiplexingPolicy
 from .rankers import (
     BasicQosAwareRanker,
@@ -31,7 +32,7 @@ from .rankers import (
 class SchedulerSpec:
     """Типизированное описание зарегистрированной стратегии планировщика."""
 
-    mode: str
+    mode: Literal["pair", "legacy", "custom"]
     ranker: Optional[type] = None
     allocator: Optional[type] = None
     multiplexing: Optional[type] = None
@@ -40,16 +41,55 @@ class SchedulerSpec:
 
     def __post_init__(self) -> None:
         if self.mode == "pair":
-            if self.ranker is None or self.allocator is None:
-                raise ValueError("pair mode requires ranker and allocator")
+            if self.custom_policy is not None or self.scheduler_cls is not None:
+                raise ValueError("pair mode cannot specify a custom policy or legacy scheduler")
+            if self.allocator is None:
+                raise ValueError("pair mode requires an allocator")
+            if not isinstance(self.allocator, type) or not issubclass(self.allocator, ResourceAllocator):
+                raise TypeError("pair mode requires a ResourceAllocator class")
+            if self.allocator.requires_multiplexing and self.multiplexing is None:
+                raise ValueError("This allocator requires a multiplexing policy")
+            _require_method(self.ranker, "rank")
         elif self.mode == "legacy":
-            if self.scheduler_cls is None:
-                raise ValueError("legacy mode requires scheduler_cls")
+            if any(x is not None for x in (self.ranker, self.allocator, self.multiplexing, self.custom_policy)):
+                raise ValueError("legacy mode only accepts scheduler_cls")
+            _require_method(self.scheduler_cls, "schedule")
         elif self.mode == "custom":
-            if self.custom_policy is None:
-                raise ValueError("custom mode requires custom_policy")
+            if self.ranker is not None or self.allocator is not None or self.scheduler_cls is not None:
+                raise ValueError("custom mode cannot specify a pair or legacy scheduler")
+            _require_method(self.custom_policy, "propose")
         else:
             raise ValueError(f"Unknown scheduler mode: {self.mode!r}")
+        if self.multiplexing is not None:
+            _require_method(self.multiplexing, "multiplex")
+
+
+def _require_method(cls, method):
+    if cls is None:
+        raise ValueError(f"Missing class implementing {method}")
+    if not isinstance(cls, type) or not callable(getattr(cls, method, None)):
+        raise TypeError(f"Expected a class implementing {method}")
+
+
+def scheduler_spec(algorithm: str) -> SchedulerSpec:
+    """Принять прежний формат при регистрации внешних стратегий из dev."""
+    if algorithm not in SCHEDULER_REGISTRY:
+        valid = ", ".join(SCHEDULER_REGISTRY)
+        raise ValueError(f"Unknown algorithm '{algorithm}'. Valid algorithms: {valid}")
+    entry = SCHEDULER_REGISTRY[algorithm]
+    if isinstance(entry, SchedulerSpec):
+        return entry
+    match entry:
+        case ("legacy", cls):
+            return SchedulerSpec(mode="legacy", scheduler_cls=cls)
+        case ("custom", policy, *extra) if len(extra) <= 1:
+            return SchedulerSpec(mode="custom", custom_policy=policy,
+                                 multiplexing=extra[0] if extra else None)
+        case ("pair", ranker, allocator, *extra) if len(extra) <= 1:
+            return SchedulerSpec(mode="pair", ranker=ranker, allocator=allocator,
+                                 multiplexing=extra[0] if extra else None)
+        case _:
+            raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
 
 
 SCHEDULER_REGISTRY = {

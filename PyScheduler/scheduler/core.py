@@ -3,7 +3,7 @@
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import GLOBALS
 from AMC import AdaptiveModulationAndCoding, McsSelectionInput
@@ -32,7 +32,7 @@ from .contracts import (
     _sigmoid_delay_function,
 )
 from .rankers import BestCQIRanker
-from .registry import SCHEDULER_REGISTRY, SchedulerSpec
+from .registry import SCHEDULER_REGISTRY, SchedulerSpec, scheduler_spec
 from .validation import (
     _AllocationGridView,
     _RollbackError,
@@ -79,6 +79,10 @@ class CQIMap:
 #                              ИНТЕРФЕЙС МОДУЛЯ
 #==============================================================================
 
+def _requires_layered_buffer(*components):
+    return any(getattr(component, "requires_layered_buffer", False) for component in components)
+
+
 class SchedulerInterface:
     """
     Интерфейс для планировщиков ресурсов.
@@ -98,11 +102,12 @@ class SchedulerInterface:
     """
 
     requires_layered_buffer = False
+    _default_pair: Optional[SchedulerSpec] = None
 
     @classmethod
     def _descriptor(cls) -> SchedulerSpec:
         """Прямые конструкторы сохраняют исходную пару при замене маршрута фабрики."""
-        return getattr(cls, "_default_pair", SchedulerSpec(mode="legacy", scheduler_cls=cls))
+        return cls._default_pair or SchedulerSpec(mode="legacy", scheduler_cls=cls)
 
     @staticmethod
     def create(algorithm: str, lte_grid, bs: BaseStation, **kwargs):
@@ -124,24 +129,14 @@ class SchedulerInterface:
         Raises:
             ValueError: Если алгоритм неизвестен
         """
-        if algorithm not in SCHEDULER_REGISTRY:
-            valid = ", ".join(SCHEDULER_REGISTRY)
-            raise ValueError(f"Unknown algorithm '{algorithm}'. Valid algorithms: {valid}")
-
-        spec = SCHEDULER_REGISTRY[algorithm]
-        if not isinstance(spec, SchedulerSpec):
-            raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
+        spec, scheduler_cls = _resolve_scheduler(algorithm)
         if spec.mode == "custom":
             return SchedulerInterface(
                 lte_grid, bs, custom_policy=spec.custom_policy(), algorithm_name=algorithm,
                 multiplexing=spec.multiplexing() if spec.multiplexing else None, **kwargs,
             )
         if spec.mode == "legacy":
-            return spec.scheduler_cls(lte_grid, bs, **kwargs)
-        scheduler_cls = _SCHEDULER_CLASSES.get(algorithm, SchedulerInterface)
-        # При замене legacy-маршрута его переопределения скрыли бы новую пару.
-        if scheduler_cls._descriptor() != spec:
-            scheduler_cls = SchedulerInterface
+            return scheduler_cls(lte_grid, bs, **kwargs)
         return scheduler_cls(
             lte_grid, bs, ranker=spec.ranker(), allocator=spec.allocator(),
             multiplexing=spec.multiplexing() if spec.multiplexing else None,
@@ -156,23 +151,9 @@ class SchedulerInterface:
     @staticmethod
     def algorithm_requires_layered_buffer(algorithm: str) -> bool:
         """Узнать требования зарегистрированной стратегии без её создания."""
-        if algorithm not in SCHEDULER_REGISTRY:
-            raise ValueError(f"Unknown algorithm '{algorithm}'")
-        spec = SCHEDULER_REGISTRY[algorithm]
-        if not isinstance(spec, SchedulerSpec):
-            raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
-        if spec.mode == "legacy":
-            components = (spec.scheduler_cls,)
-        elif spec.mode == "pair":
-            components = (spec.ranker, spec.allocator, spec.multiplexing)
-            scheduler_cls = _SCHEDULER_CLASSES.get(algorithm)
-            if scheduler_cls is not None and scheduler_cls._descriptor() == spec:
-                components = (*components, scheduler_cls)
-        else:
-            components = (spec.custom_policy, spec.multiplexing)
-        return any(
-            component is not None and getattr(component, "requires_layered_buffer", False)
-            for component in components
+        spec, cls = _resolve_scheduler(algorithm)
+        return _requires_layered_buffer(
+            cls, spec.ranker, spec.allocator, spec.multiplexing, spec.custom_policy
         )
 
     @property
@@ -243,9 +224,8 @@ class SchedulerInterface:
         self._active_views = None
         self._tti_binding = None
         self._bound_bs = bs
-        self._requires_layered_buffer = any(
-            getattr(component, "requires_layered_buffer", False)
-            for component in (type(self), ranker, allocator, multiplexing, custom_policy)
+        self._requires_layered_buffer = _requires_layered_buffer(
+            type(self), ranker, allocator, multiplexing, custom_policy
         )
         self._check_buffer_mode(bs)
 
@@ -998,12 +978,12 @@ class SchedulerInterface:
                 raise ValueError(
                     "The buffer status list must not be empty."
                 )
-        
+
             if not all(status.ue_id == buffer_status_list[0].ue_id for status in buffer_status_list):
                 raise ValueError(
                     "The UE ID in all buffer statuses must be the same"
                 )
-            
+
             active = [status for status in buffer_status_list if status.buffer_size > 0]
             if not active or tb_size == 0:
                 return []
@@ -2012,3 +1992,15 @@ _SCHEDULER_CLASSES = {
         BasicQosAwareScheduler, QosAwareScheduler,
     )
 }
+
+
+def _resolve_scheduler(algorithm: str):
+    """Фабрика и проверка режима буфера должны выбрать один и тот же класс."""
+    spec = scheduler_spec(algorithm)
+    if spec.mode == "legacy":
+        return spec, spec.scheduler_cls
+    cls = _SCHEDULER_CLASSES.get(algorithm)
+    # При замене маршрута переопределения старого класса скрыли бы новую стратегию.
+    if cls is None or cls._default_pair != spec:
+        cls = SchedulerInterface
+    return spec, cls
