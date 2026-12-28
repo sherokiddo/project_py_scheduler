@@ -6,8 +6,10 @@ import GLOBALS
 from AMC import is_valid_cqi as _is_valid_cqi
 
 from .contracts import (
+    DEFAULT_GROUPING_PARAMETER,
     AllocationResult,
     DefaultPrefilter,
+    GroupedStrategy,
     PassThroughPrefilter,
     ResourceAllocator,
     SchedulingViews,
@@ -15,7 +17,6 @@ from .contracts import (
     _resolve_rbg_cqi,
     _sigmoid_delay_function,
     _total_rbgs,
-    _validate_grouping_parameter,
     _wb_bits_per_rb,
 )
 
@@ -461,26 +462,18 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
         return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
 
-class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
+class BasicQosAwareAllocator(GroupedStrategy, _ResultAllocateMixin, ResourceAllocator):
     """Распределение RBG для BasicQosAwareScheduler с учётом очередей по QCI."""
 
     requires_layered_buffer = True
     channel_awareness = ("WB", "SB")
 
-    def __init__(self, grouping_parameter=50, metric_mode="coita"):
+    def __init__(self, grouping_parameter=DEFAULT_GROUPING_PARAMETER, metric_mode="coita"):
         if metric_mode not in ("coita", "pf"):
             raise ValueError("metric_mode must be coita or pf")
-        self.grouping_parameter = grouping_parameter
+        super().__init__(grouping_parameter)
         self.metric_mode = metric_mode
         self.prefilter_strategy = PassThroughPrefilter("BasicQoS per-RBG selection")
-
-    @property
-    def grouping_parameter(self) -> int:
-        return self._grouping_parameter
-
-    @grouping_parameter.setter
-    def grouping_parameter(self, value: int) -> None:
-        self._grouping_parameter = _validate_grouping_parameter(value)
 
     def allocate_result(self, tti, ues_with_pdcch, eligible_ues, views, state) -> AllocationResult:
         allocation = {u['UE_ID']: [] for u in eligible_ues}

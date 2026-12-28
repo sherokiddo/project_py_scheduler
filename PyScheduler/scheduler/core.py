@@ -12,8 +12,10 @@ from BS_MODULE import BaseStation
 from DL_BUFFER_PROCESSOR import DlBufferProcessor
 
 from .contracts import (
+    DEFAULT_GROUPING_PARAMETER,
     AllocationResult,
     CustomSchedulingPolicy,
+    GroupedStrategy,
     LegacyAmcView,
     LegacyBuffersView,
     LegacyCqiView,
@@ -220,6 +222,8 @@ class SchedulerInterface:
         # До PDCCH custom использует общий порядок по WB CQI.
         self._ranker = BestCQIRanker() if custom_policy is not None else ranker
         self._allocator = allocator
+        if isinstance(ranker, GroupedStrategy) and isinstance(allocator, GroupedStrategy):
+            allocator.share_grouping(ranker)
         self._has_rr_state = bool(allocator is not None and allocator.uses_rr_state)
         self._active_views = None
         self._tti_binding = None
@@ -1911,7 +1915,7 @@ class BasicQosAwareScheduler(SchedulerInterface):
     _registry_key = "BasicQosAware"
     _default_pair = SCHEDULER_REGISTRY[_registry_key]
 
-    def __init__(self, lte_grid, bs, grouping_parameter=50, metric_mode="coita", **kwargs):
+    def __init__(self, lte_grid, bs, grouping_parameter=DEFAULT_GROUPING_PARAMETER, metric_mode="coita", **kwargs):
         super().__init__(lte_grid, bs, **kwargs)
         self.grouping_parameter = grouping_parameter
         self.metric_mode = metric_mode
@@ -1923,7 +1927,6 @@ class BasicQosAwareScheduler(SchedulerInterface):
     @grouping_parameter.setter
     def grouping_parameter(self, value):
         self._ranker.grouping_parameter = value
-        self._allocator.grouping_parameter = self._ranker.grouping_parameter
 
     @property
     def metric_mode(self):
