@@ -32,7 +32,7 @@ from .contracts import (
     _sigmoid_delay_function,
 )
 from .rankers import BestCQIRanker
-from .registry import SCHEDULER_REGISTRY
+from .registry import SCHEDULER_REGISTRY, SchedulerSpec
 from .validation import (
     _AllocationGridView,
     _RollbackError,
@@ -100,9 +100,9 @@ class SchedulerInterface:
     requires_layered_buffer = False
 
     @classmethod
-    def _descriptor(cls) -> Tuple:
+    def _descriptor(cls) -> SchedulerSpec:
         """Прямые конструкторы сохраняют исходную пару при замене маршрута фабрики."""
-        return getattr(cls, "_default_pair", ("legacy", cls))
+        return getattr(cls, "_default_pair", SchedulerSpec(mode="legacy", scheduler_cls=cls))
 
     @staticmethod
     def create(algorithm: str, lte_grid, bs: BaseStation, **kwargs):
@@ -128,26 +128,25 @@ class SchedulerInterface:
             valid = ", ".join(SCHEDULER_REGISTRY)
             raise ValueError(f"Unknown algorithm '{algorithm}'. Valid algorithms: {valid}")
 
-        match SCHEDULER_REGISTRY[algorithm]:
-            case ("custom", policy_cls, *policies) if len(policies) <= 1:
-                return SchedulerInterface(
-                    lte_grid, bs, custom_policy=policy_cls(), algorithm_name=algorithm,
-                    multiplexing=policies[0]() if policies else None, **kwargs,
-                )
-            case ("legacy", scheduler_cls):
-                return scheduler_cls(lte_grid, bs, **kwargs)
-            case ("pair", ranker_cls, allocator_cls, *policies) if len(policies) <= 1:
-                scheduler_cls = _SCHEDULER_CLASSES.get(algorithm, SchedulerInterface)
-                # При замене legacy-маршрута его переопределения скрыли бы новую пару.
-                if scheduler_cls._descriptor() != SCHEDULER_REGISTRY[algorithm]:
-                    scheduler_cls = SchedulerInterface
-                return scheduler_cls(
-                    lte_grid, bs, ranker=ranker_cls(), allocator=allocator_cls(),
-                    multiplexing=policies[0]() if policies else None,
-                    algorithm_name=algorithm, **kwargs,
-                )
-            case _:
-                raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
+        spec = SCHEDULER_REGISTRY[algorithm]
+        if not isinstance(spec, SchedulerSpec):
+            raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
+        if spec.mode == "custom":
+            return SchedulerInterface(
+                lte_grid, bs, custom_policy=spec.custom_policy(), algorithm_name=algorithm,
+                multiplexing=spec.multiplexing() if spec.multiplexing else None, **kwargs,
+            )
+        if spec.mode == "legacy":
+            return spec.scheduler_cls(lte_grid, bs, **kwargs)
+        scheduler_cls = _SCHEDULER_CLASSES.get(algorithm, SchedulerInterface)
+        # При замене legacy-маршрута его переопределения скрыли бы новую пару.
+        if scheduler_cls._descriptor() != spec:
+            scheduler_cls = SchedulerInterface
+        return scheduler_cls(
+            lte_grid, bs, ranker=spec.ranker(), allocator=spec.allocator(),
+            multiplexing=spec.multiplexing() if spec.multiplexing else None,
+            algorithm_name=algorithm, **kwargs,
+        )
 
     @staticmethod
     def available_algorithms():
@@ -159,19 +158,22 @@ class SchedulerInterface:
         """Узнать требования зарегистрированной стратегии без её создания."""
         if algorithm not in SCHEDULER_REGISTRY:
             raise ValueError(f"Unknown algorithm '{algorithm}'")
-        descriptor = SCHEDULER_REGISTRY[algorithm]
-        if descriptor[0] == "legacy":
-            components = descriptor[1:]
-        elif descriptor[0] == "pair":
-            components = descriptor[1:]
-            scheduler_cls = _SCHEDULER_CLASSES.get(algorithm)
-            if scheduler_cls is not None and scheduler_cls._descriptor() == descriptor:
-                components = (*components, scheduler_cls)
-        elif descriptor[0] == "custom":
-            components = descriptor[1:]
-        else:
+        spec = SCHEDULER_REGISTRY[algorithm]
+        if not isinstance(spec, SchedulerSpec):
             raise ValueError(f"Invalid scheduler descriptor for '{algorithm}'")
-        return any(getattr(component, "requires_layered_buffer", False) for component in components)
+        if spec.mode == "legacy":
+            components = (spec.scheduler_cls,)
+        elif spec.mode == "pair":
+            components = (spec.ranker, spec.allocator, spec.multiplexing)
+            scheduler_cls = _SCHEDULER_CLASSES.get(algorithm)
+            if scheduler_cls is not None and scheduler_cls._descriptor() == spec:
+                components = (*components, scheduler_cls)
+        else:
+            components = (spec.custom_policy, spec.multiplexing)
+        return any(
+            component is not None and getattr(component, "requires_layered_buffer", False)
+            for component in components
+        )
 
     @property
     def amc(self) -> AdaptiveModulationAndCoding:
@@ -218,14 +220,14 @@ class SchedulerInterface:
                 raise TypeError("custom_policy must implement propose")
         elif ranker is None and allocator is None:
             # Прямой вызов старого конструктора получает ту же пару, что и create().
-            match self._descriptor():
-                case ("pair", ranker_cls, allocator_cls, *policies):
-                    ranker, allocator = ranker_cls(), allocator_cls()
-                    if policies and multiplexing is None:
-                        multiplexing = policies[0]()
+            spec = self._descriptor()
+            if spec.mode == "pair":
+                ranker, allocator = spec.ranker(), spec.allocator()
+                if spec.multiplexing is not None and multiplexing is None:
+                    multiplexing = spec.multiplexing()
         if (ranker is None) != (allocator is None):
             raise ValueError("ranker and allocator must be provided together")
-        if getattr(allocator, "requires_multiplexing", False) and multiplexing is None:
+        if allocator is not None and allocator.requires_multiplexing and multiplexing is None:
             raise ValueError("This allocator requires a multiplexing policy")
         if multiplexing is not None and not callable(getattr(multiplexing, "multiplex", None)):
             raise TypeError("Invalid multiplexing policy")
@@ -237,7 +239,7 @@ class SchedulerInterface:
         # До PDCCH custom использует общий порядок по WB CQI.
         self._ranker = BestCQIRanker() if custom_policy is not None else ranker
         self._allocator = allocator
-        self._has_rr_state = bool(getattr(allocator, "uses_rr_state", False))
+        self._has_rr_state = bool(allocator is not None and allocator.uses_rr_state)
         self._active_views = None
         self._tti_binding = None
         self._bound_bs = bs
@@ -1349,7 +1351,7 @@ class SchedulerInterface:
                 reserved_count = len(grid.acquired)
                 result = _validate_allocation(
                     raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
-                    subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
+                    subband=proposal or "SB" in self._allocator.channel_awareness,
                     mcs_by_ue=self._mcs_by_ue or None,
                 )
                 self._assert_tti_binding()
@@ -1940,9 +1942,8 @@ class BasicQosAwareScheduler(SchedulerInterface):
 
     @grouping_parameter.setter
     def grouping_parameter(self, value):
-        if value <= 0:
-            raise ValueError("grouping_parameter must be positive")
-        self._ranker.grouping_parameter = self._allocator.grouping_parameter = value
+        self._ranker.grouping_parameter = value
+        self._allocator.grouping_parameter = self._ranker.grouping_parameter
 
     @property
     def metric_mode(self):

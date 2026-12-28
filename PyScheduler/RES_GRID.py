@@ -386,11 +386,7 @@ class RES_GRID_LTE:
             return success
         return False
     
-    def ALLOCATE_RB_PAIR(self, tti: int, freq_idx: int, UE_ID: int) -> bool:
-        targets = [
-            (f"sub_{tti % 10}_slot_{slot}", freq_idx)
-            for slot in (0, 1)
-        ]
+    def _allocate_targets(self, tti: int, targets, UE_ID: int) -> bool:
         for slot_id, freq in targets:
             rb = self.GET_RB(tti, slot_id, freq)
             if rb is None or not rb.CHCK_RB():
@@ -403,6 +399,13 @@ class RES_GRID_LTE:
                 return False
             allocated.append((slot_id, freq))
         return True
+
+    def ALLOCATE_RB_PAIR(self, tti: int, freq_idx: int, UE_ID: int) -> bool:
+        targets = [
+            (f"sub_{tti % 10}_slot_{slot}", freq_idx)
+            for slot in (0, 1)
+        ]
+        return self._allocate_targets(tti, targets, UE_ID)
     
     def RELEASE_RB(self, tti: int, slot_id: str, freq_idx: int) -> bool:
         rb = self.GET_RB(tti, slot_id, freq_idx)
@@ -444,18 +447,7 @@ class RES_GRID_LTE:
             for slot in (0, 1)
             for freq in rb_indices
         ]
-        for slot_id, freq in targets:
-            rb = self.GET_RB(tti, slot_id, freq)
-            if rb is None or not rb.CHCK_RB():
-                return False
-        allocated = []
-        for slot_id, freq in targets:
-            if not self.ALLOCATE_RB(tti, slot_id, freq, UE_ID):
-                for prev_slot_id, prev_freq in allocated:
-                    self.RELEASE_RB(tti, prev_slot_id, prev_freq)
-                return False
-            allocated.append((slot_id, freq))
-        return True
+        return self._allocate_targets(tti, targets, UE_ID)
 
     def RELEASE_RBG(self, tti: int, rbg_idx: int) -> bool:
         subframe = tti % 10

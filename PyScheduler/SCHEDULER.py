@@ -132,9 +132,6 @@ from scheduler.allocators import (
     RRCyclicAllocator,
     TDGreedyAllocator,
 )
-from scheduler.allocators import _advance_rr_on_pdcch_block as _advance_rr_on_pdcch_block
-from scheduler.allocators import _finalize_rr_state as _finalize_rr_state
-from scheduler.allocators import _ResultAllocateMixin as _ResultAllocateMixin
 from scheduler.contracts import (
     AllocationProposal,
     AllocationResult,
@@ -164,12 +161,6 @@ from scheduler.contracts import (
     StatsView,
     UserRanker,
 )
-from scheduler.contracts import _ReadOnlyGridView as _ReadOnlyGridView
-from scheduler.contracts import _resolve_rbg_cqi as _resolve_rbg_cqi
-from scheduler.contracts import _sigmoid_delay_function as _sigmoid_delay_function
-from scheduler.contracts import _total_rbgs as _total_rbgs
-from scheduler.contracts import _wb_bits_per_rb as _wb_bits_per_rb
-from scheduler.core import _SCHEDULER_CLASSES as _SCHEDULER_CLASSES
 from scheduler.core import (
     BasicQosAwareScheduler,
     BestCQIScheduler,
@@ -184,7 +175,6 @@ from scheduler.core import (
     SchedulerInterface,
     default_lcid_for_bearer,
 )
-from scheduler.core import _is_valid_cqi as _is_valid_cqi
 from scheduler.policies import QosMultiplexingPolicy
 from scheduler.rankers import (
     BasicQosAwareRanker,
@@ -197,11 +187,7 @@ from scheduler.rankers import (
     QosAwareRanker,
     RoundRobinRanker,
 )
-from scheduler.rankers import _rotate_window as _rotate_window
-from scheduler.registry import SCHEDULER_REGISTRY
-from scheduler.validation import _AllocationGridView as _AllocationGridView
-from scheduler.validation import _is_index as _is_index
-from scheduler.validation import _validate_allocation as _validate_allocation
+from scheduler.registry import SCHEDULER_REGISTRY, SchedulerSpec
 from TRAFFIC_MODEL import QCI
 from TRANSPORT_BLOCK import TransportBlock
 
@@ -260,6 +246,7 @@ __all__ = [
     "RoundRobinScheduler",
     "SCHEDULER_REGISTRY",
     "SchedulerInterface",
+    "SchedulerSpec",
     "SchedulerState",
     "SchedulingGrant",
     "SchedulingViews",

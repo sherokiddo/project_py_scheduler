@@ -576,6 +576,13 @@ class ResourceAllocator(ABC):
         return self.allocate(tti, ues_with_pdcch, eligible_ues, views, state)
 
 
+def _validate_grouping_parameter(value: int) -> int:
+    """Проверить положительность параметра группировки HOL-задержек."""
+    if value <= 0:
+        raise ValueError(f"grouping_parameter must be positive, got {value}")
+    return value
+
+
 def _wb_bits_per_rb(ue_id: int, views: SchedulingViews) -> int:
     """Оценить ёмкость PRB по валидному WB CQI."""
     cqi = views.cqi.get_wb(ue_id)
