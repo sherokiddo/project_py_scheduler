@@ -142,7 +142,7 @@ class FDProportionalFairRanker(ProportionalFairRanker):
 
 
 class FDFairGreedyRanker:
-    """Стратегия ранжирования FD_FGS по rr_ue_offset без пересортировки ue_last_served (M6c)."""
+    """Стратегия ранжирования FD_FGS по rr_ue_offset и ue_last_served (M6c)."""
 
     fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
@@ -154,7 +154,7 @@ class FDFairGreedyRanker:
         views: SchedulingViews,
         state: ReadOnlyStateView,
     ) -> List[Dict]:
-        """Повернуть windowed_ues по rr_ue_offset и присвоить нисходящий priority."""
+        """Повернуть windowed_ues по rr_ue_offset, отсортировать по ue_last_served и присвоить priority."""
         if not windowed_ues:
             return windowed_ues
 
@@ -162,6 +162,7 @@ class FDFairGreedyRanker:
         rotated_ues, ues_to_plan = _rotate_window(
             windowed_ues, rr_ue_offset, views.max_dl_ue_tti
         )
+        rotated_ues.sort(key=lambda u: state.get_ue_last_served(u["UE_ID"]))
 
         for idx, user in enumerate(rotated_ues):
             user["priority"] = ues_to_plan - idx
