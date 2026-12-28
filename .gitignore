@@ -13,6 +13,7 @@ PyScheduler/output.txt
 .spyproject/**
 *.log
 logs/
+.venv
 .git.accidental-backup/
 # Результаты запуска из корня репозитория
 /emp_stats.csv
@@ -22,7 +23,6 @@ logs/
 /emp_stats_detailed.json
 /lte_stats.csv
 /output.txt
-
 # Кэш pytest
 .pytest_cache/
 .DS_Store
