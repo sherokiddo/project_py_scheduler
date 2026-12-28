@@ -10,15 +10,15 @@
 #   с эталонной реализацией MRG32k3a и поддержку изолированных потоков
 #   (streams) и прогонов (runs) для воспроизводимости экспериментов.
 #
-# Происхождение алгоритмов (Provenance):
-#   - Чистая реализация по открытым спецификациям (Clean-Room):
+# Происхождение алгоритмов:
+#   - Чистая реализация по открытым спецификациям:
 #     - Ядро RngStream (MRG32k3a): реализовано с нуля по открытым публикациям
 #       P. L'Ecuyer (1999, "Good Parameters and Implementations for Combined Multiple
 #       Recursive Random Number Generators"; 2002, "An Object-Oriented Random-Number
 #       Package with Many Long Streams and Substreams") на точной целочисленной
 #       модульной арифметике Python и двоичном возведении матриц перехода в степень.
-#       Заимствования исходного кода из ns-3 (GPLv2) отсутствуют; эталонная
-#       реализация ns3::RngStream используется исключительно как внешний оракул
+#       Заимствования исходного кода из ns-3 отсутствуют; эталонная
+#       реализация ns3::RngStream используется исключительно как внешний механизм
 #       в тестах побитовой эквивалентности.
 #     - Ядро PhiloxStream: Philox4x64-10 (J. K. Salmon et al., SC'11, 2011).
 #   - Самостоятельно разработанные компоненты PyScheduler: интерфейсы UniformEngine
@@ -28,7 +28,7 @@
 #     потокобезопасная инициализация кэша матриц и реестр потоков StreamAllocator.
 #
 # Версия: 2.1.0
-# Дата последнего изменения: 2026-12-11
+# Дата последнего изменения: 2026-12-28
 # Автор: Шаимов Богдан
 # Версия Python Kernel: 3.12.9
 # v.1.1.0:
@@ -59,7 +59,8 @@
 #   независимо от порядка регистрации, введено правило единственного владельца ключа.
 # v.2.1.0:
 # - Порог отсечения bound / std в normal() сужен до 1e-3.
-# - В exponential() добавлен асимптотический fallback u * bound при андерфлоу float64.
+# - В exponential() порог равномерного приближения u * bound расширен до
+#   bound / mean <= 2^-53 с учетом деградации точности в субнормальных float64.
 # - Сдвиг прогона run_idx в RngStream выровнен на (run_idx - 1) * 2^76.
 # - Ядро RngStream (MRG32k3a) переписано с нуля по открытой спецификации L'Ecuyer
 #   на точной целочисленной арифметике с сохранением побитовой эквивалентности.
@@ -69,6 +70,7 @@
 import hashlib
 import json
 import math
+import sys
 import threading
 from typing import Dict, List, Optional, Protocol, Tuple, Type
 
@@ -115,7 +117,7 @@ class RandomProvider(Protocol):
     Внешний контракт источника случайных распределений для моделей симулятора.
 
     Используется для передачи генератора в модели мобильности, радиоканала
-    и трафика через внедрение зависимостей (Dependency Injection).
+    и трафика через внедрение зависимостей.
     """
 
     def uniform(self, min_val: float = 0.0, max_val: float = 1.0) -> float:
@@ -165,6 +167,11 @@ class RandomProvider(Protocol):
     def exponential(self, mean: float = 1.0, bound: float = 0.0) -> float:
         """
         Генерация случайного числа с экспоненциальным распределением.
+
+        При bound > 0 моделируется усеченное распределение на [0.0, bound];
+        при крайне малом отношении bound / mean <= 2^-53 допускается переход
+        к равномерному приближению на [0.0, bound) для защиты от потери точности
+        в субнормальных числах float64.
 
         Args:
             mean (float, optional): Математическое ожидание (> 0.0). По умолчанию 1.0.
@@ -605,6 +612,7 @@ class RandomGenerator:
 
     _MAX_REJECTION_ATTEMPTS: int = 100_000
     _MIN_NORMAL_BOUND_RATIO: float = 1e-3
+    _UNIFORM_EXP_BOUND_RATIO: float = 0.5 * sys.float_info.epsilon  # 2^-53 (~1.11e-16)
 
     _ENGINES: Dict[str, Type[UniformEngine]] = {
         "MRG32k3a": RngStream,
@@ -808,6 +816,10 @@ class RandomGenerator:
         """
         Генерация случайного числа с экспоненциальным распределением.
 
+        При bound > 0 использует аналитическое усечение на [0.0, bound].
+        Если bound / mean <= 2^-53 (включая зону субнормальных float64),
+        возвращает равномерное приближение u * bound с ошибкой < 0.5 ulp.
+
         Args:
             mean (float, optional): Математическое ожидание (> 0.0). По умолчанию 1.0.
             bound (float, optional): Верхний предел значения (>= 0.0, при 0.0 не ограничен).
@@ -838,9 +850,10 @@ class RandomGenerator:
 
         if bound > 0.0:
             u = stream.rand_u01()
-            neg_expm1 = -math.expm1(-bound / mean)
-            if neg_expm1 == 0.0:
+            ratio = bound / mean
+            if ratio <= self._UNIFORM_EXP_BOUND_RATIO:
                 return u * bound
+            neg_expm1 = -math.expm1(-ratio)
             scaled = u * neg_expm1
             if scaled >= 1.0:
                 return bound
