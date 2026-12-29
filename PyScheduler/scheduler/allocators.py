@@ -6,8 +6,10 @@ import GLOBALS
 from AMC import is_valid_cqi as _is_valid_cqi
 
 from .contracts import (
+    DEFAULT_GROUPING_PARAMETER,
     AllocationResult,
     DefaultPrefilter,
+    GroupedStrategy,
     PassThroughPrefilter,
     ResourceAllocator,
     SchedulingViews,
@@ -460,18 +462,16 @@ class FDFairGreedyAllocator(FDPerRBGAllocator):
         return AllocationResult(ue_prbs=allocation, ue_capacity_bits=capacity_bits)
 
 
-class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
+class BasicQosAwareAllocator(GroupedStrategy, _ResultAllocateMixin, ResourceAllocator):
     """Распределение RBG для BasicQosAwareScheduler с учётом очередей по QCI."""
 
     requires_layered_buffer = True
     channel_awareness = ("WB", "SB")
 
-    def __init__(self, grouping_parameter=50, metric_mode="coita"):
-        if grouping_parameter <= 0:
-            raise ValueError("grouping_parameter must be positive")
+    def __init__(self, grouping_parameter=DEFAULT_GROUPING_PARAMETER, metric_mode="coita"):
         if metric_mode not in ("coita", "pf"):
             raise ValueError("metric_mode must be coita or pf")
-        self.grouping_parameter = grouping_parameter
+        super().__init__(grouping_parameter)
         self.metric_mode = metric_mode
         self.prefilter_strategy = PassThroughPrefilter("BasicQoS per-RBG selection")
 
@@ -512,8 +512,6 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
 
         for rbg_idx in range(_total_rbgs(views.grid)):
             if not gbr_groups and not non_gbr_groups:
-                break
-            if all(buf <= 0 for buf in remaining_flow_buffer.values()):
                 break
 
             rb_indices = views.grid.rbg_indices(rbg_idx)
@@ -584,7 +582,7 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
                     best_flow_user = (ue_id, qci, lcid)
                     best_user_cqi = cqi
 
-            best_ue_id, qci, best_lcid = best_flow_user
+            best_ue_id, _, _ = best_flow_user
             if best_ue_id is None:
                 continue
 

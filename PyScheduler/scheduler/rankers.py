@@ -3,6 +3,7 @@
 from typing import Dict, List, Optional, Tuple
 
 from .contracts import (
+    GroupedStrategy,
     ReadOnlyStateView,
     SchedulingViews,
     _sigmoid_delay_function,
@@ -96,6 +97,7 @@ class RoundRobinRanker:
 
     fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ()
+    _log_tag: str = "RoundRobin"
     __slots__ = ()
 
     def rank(
@@ -120,7 +122,7 @@ class RoundRobinRanker:
         if views.verbose:
             top_ue = rotated_ues[0]["UE_ID"]
             print(
-                f"[SCHEDULER.RoundRobin TTI {views.tti}] Priority: "
+                f"[SCHEDULER.{self._log_tag} TTI {views.tti}] Priority: "
                 f"Rotated (start UE {top_ue}, offset={rr_ue_offset})"
             )
 
@@ -141,54 +143,19 @@ class FDProportionalFairRanker(ProportionalFairRanker):
     __slots__ = ()
 
 
-class FDFairGreedyRanker:
+class FDFairGreedyRanker(RoundRobinRanker):
     """Стратегия ранжирования FD_FGS по rr_ue_offset и ue_last_served (M6c)."""
 
-    fill_pdcch_quota = True
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
+    _log_tag: str = "FDxFGS"
     __slots__ = ()
 
-    def rank(
-        self,
-        windowed_ues: List[Dict],
-        views: SchedulingViews,
-        state: ReadOnlyStateView,
-    ) -> List[Dict]:
-        """Повернуть windowed_ues по rr_ue_offset, отсортировать по ue_last_served и присвоить priority."""
-        if not windowed_ues:
-            return windowed_ues
 
-        rr_ue_offset = state.get_rr_ue_offset()
-        rotated_ues, ues_to_plan = _rotate_window(
-            windowed_ues, rr_ue_offset, views.max_dl_ue_tti
-        )
-        rotated_ues.sort(key=lambda u: state.get_ue_last_served(u["UE_ID"]))
-
-        for idx, user in enumerate(rotated_ues):
-            user["priority"] = ues_to_plan - idx
-
-        if views.verbose:
-            top_ue = rotated_ues[0]["UE_ID"]
-            print(
-                f"[SCHEDULER.FDxFGS TTI {views.tti}] Priority: "
-                f"Rotated (start UE {top_ue}, offset={rr_ue_offset})"
-            )
-
-        return rotated_ues
-
-
-class BasicQosAwareRanker:
+class BasicQosAwareRanker(GroupedStrategy):
     """Стратегия ранжирования BasicQosAware по GBR/non-GBR и HOL-группам (M7a)."""
 
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
-    __slots__ = ("grouping_parameter",)
-
-    def __init__(self, grouping_parameter: int = 50) -> None:
-        if grouping_parameter <= 0:
-            raise ValueError(
-                f"grouping_parameter must be positive, got {grouping_parameter}"
-            )
-        self.grouping_parameter = grouping_parameter
+    __slots__ = ()
 
     def rank(
         self,

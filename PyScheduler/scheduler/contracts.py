@@ -576,6 +576,42 @@ class ResourceAllocator(ABC):
         return self.allocate(tti, ues_with_pdcch, eligible_ues, views, state)
 
 
+DEFAULT_GROUPING_PARAMETER = 50
+
+
+@dataclass(slots=True)
+class _HolGrouping:
+    size: int
+
+
+class GroupedStrategy:
+    """Ранкер и аллокатор BasicQosAware используют общую ширину HOL-группы."""
+
+    __slots__ = ("_grouping",)
+
+    def __init__(self, grouping_parameter: int = DEFAULT_GROUPING_PARAMETER):
+        self._grouping = _HolGrouping(_validate_grouping_parameter(grouping_parameter))
+
+    @property
+    def grouping_parameter(self) -> int:
+        return self._grouping.size
+
+    @grouping_parameter.setter
+    def grouping_parameter(self, value: int) -> None:
+        self._grouping.size = _validate_grouping_parameter(value)
+
+    def share_grouping(self, other: "GroupedStrategy") -> None:
+        if self.grouping_parameter != other.grouping_parameter:
+            raise ValueError("Both strategies must use the same grouping_parameter")
+        self._grouping = other._grouping
+
+
+def _validate_grouping_parameter(value: int) -> int:
+    if not GLOBALS.is_integer(value) or value <= 0:
+        raise ValueError(f"grouping_parameter must be a positive integer, got {value!r}")
+    return int(value)
+
+
 def _wb_bits_per_rb(ue_id: int, views: SchedulingViews) -> int:
     """Оценить ёмкость PRB по валидному WB CQI."""
     cqi = views.cqi.get_wb(ue_id)
