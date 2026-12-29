@@ -70,11 +70,81 @@
 """
 
 from collections import deque
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from enum import Enum
+from secrets import randbelow
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import GLOBALS
 import numpy as np
+from RNG import MAX_SEED, RandomProvider, StreamAllocator
 from TRAFFIC_MODEL import MMPPModel, OnOffModel, PoissonModel
+
+if TYPE_CHECKING:
+    from TRANSPORT_BLOCK import TransportBlock
+
+
+def _is_feedback_integer(value: object) -> bool:
+    """Проверить целое значение ACK/NACK, исключая интервалы времени NumPy."""
+    return GLOBALS.is_integer(value) and not isinstance(value, np.timedelta64)
+
+
+def validate_dl_probability(value: float) -> None:
+    """Проверить вероятность успешного приёма транспортного блока.
+
+    Args:
+        value (float): Вероятность ACK в диапазоне [0, 1].
+
+    Raises:
+        TypeError: Передано логическое или нечисловое значение.
+        ValueError: Значение вне диапазона [0, 1] или NaN.
+    """
+    if not (_is_feedback_integer(value) or isinstance(value, (float, np.floating))):
+        raise TypeError("Вероятность успешного приёма должна быть числом")
+    if not 0 <= value <= 1:
+        raise ValueError("Вероятность успешного приёма должна быть в диапазоне [0, 1]")
+
+
+def dl_feedback_provider(allocator: StreamAllocator, ue_id: int) -> RandomProvider:
+    """Выделить отдельный поток приёма TB для одного UE.
+
+    Args:
+        allocator (StreamAllocator): Распределитель потоков текущего прогона.
+        ue_id (int): Неотрицательный идентификатор получателя.
+
+    Returns:
+        RandomProvider: Поток приёма блоков для указанного UE.
+
+    Raises:
+        ValueError: Некорректный идентификатор UE или повторная выдача потока.
+    """
+    if not _is_feedback_integer(ue_id) or ue_id < 0:
+        raise ValueError("UE_ID должен быть неотрицательным целым числом")
+    return allocator.get_provider("UE", "DL_TB_RECEPTION", int(ue_id))
+
+
+class HarqFeedbackStatus(str, Enum):
+    """Статус приёма одного транспортного блока на стороне UE."""
+
+    ACK = "ACK"
+    NACK = "NACK"
+
+
+@dataclass(frozen=True)
+class DlHarqFeedback:
+    """Ответ UE с идентификаторами блока, HARQ-процесса и попытки.
+
+    Attributes:
+        tb_id (tuple[int, int]): Исходный TTI блока и идентификатор UE.
+        harq_process_id (int): Идентификатор процесса из блока.
+        rx_tti (int): Интервал текущей попытки приёма.
+        status (HarqFeedbackStatus): Общий ответ для всех сегментов TB.
+    """
+
+    tb_id: tuple[int, int]
+    harq_process_id: int
+    rx_tti: int
+    status: HarqFeedbackStatus
 
 
 class Packet:
@@ -316,6 +386,9 @@ class UserEquipment:
 
         """
         self.UE_ID = UE_ID
+        self._dl_feedback_rng: Optional[RandomProvider] = None
+        self._last_feedback_tti = -1
+        self._feedback_attempts: set[tuple[tuple[int, int], int]] = set()
         self.position = (x, y)  # Координаты (x, y) в метрах
         self.ue_class = ue_class
 
@@ -689,6 +762,64 @@ class UserEquipment:
             "SINR": self.SINR,
             "distance": self.dist_to_BS_2D,  # возможно оно тут нафиг не надо я пока не вставлял расчеты SINR
         }
+
+    def BUILD_DL_HARQ_FEEDBACK(
+        self,
+        block: "TransportBlock",
+        *,
+        rx_tti: int,
+        success_probability: float,
+        rng: Optional[RandomProvider] = None,
+    ) -> DlHarqFeedback:
+        """Сформировать ACK или NACK для всего блока по заданной вероятности приёма.
+
+        ACK возвращается, если rng.uniform() < success_probability, иначе NACK.
+        Метод не меняет блок, очереди и статистику и не запускает повторную передачу.
+        Для UE время приёма не убывает. В одном TTI пара (tb_id, harq_id)
+        обрабатывается один раз. В следующем TTI допустима новая попытка.
+
+        Args:
+            block (TransportBlock): Непустой блок для этого UE с исходным TTI.
+            rx_tti (int): Интервал приёма, начиная с исходного TTI блока.
+            success_probability (float): Вероятность ACK от 0 до 1 включительно.
+            rng (RandomProvider, optional): Поток UE. При None UE один раз создаёт
+                собственный поток с GLOBALS.SEED или случайным seed.
+
+        Returns:
+            DlHarqFeedback: Ответ с идентификатором исходного блока.
+
+        Raises:
+            ValueError: Ошибка адресации, пустой блок, отсутствующий исходный
+                TTI, недопустимое время, повтор попытки или неверная вероятность.
+            TypeError: Неверный тип вероятности.
+        """
+        if not _is_feedback_integer(self.UE_ID) or block.ue_id != self.UE_ID:
+            raise ValueError("Транспортный блок адресован другому UE")
+        tb_id = block.tb_id
+        if tb_id is None:
+            raise ValueError("Для HARQ нужен исходный TTI транспортного блока")
+        if not _is_feedback_integer(rx_tti) or int(rx_tti) < tb_id[0]:
+            raise ValueError("TTI приёма должен быть целым и не раньше исходного TTI блока")
+        rx_tti = int(rx_tti)
+        if not block.buffer:
+            raise ValueError("Нельзя сформировать обратную связь для пустого TB")
+        validate_dl_probability(success_probability)
+        attempt = (tb_id, block.harq_id)
+        if rx_tti < self._last_feedback_tti:
+            raise ValueError("TTI приёма предшествует последнему обработанному TTI")
+        if rx_tti == self._last_feedback_tti and attempt in self._feedback_attempts:
+            raise ValueError("Повторная обработка одной попытки приёма TB")
+        if rng is None:
+            if self._dl_feedback_rng is None:
+                seed = GLOBALS.SEED if GLOBALS.SEED is not None else randbelow(MAX_SEED) + 1
+                self._dl_feedback_rng = dl_feedback_provider(StreamAllocator(seed=seed), self.UE_ID)
+            rng = self._dl_feedback_rng
+        status = HarqFeedbackStatus.ACK if rng.uniform() < success_probability else HarqFeedbackStatus.NACK
+        if rx_tti != self._last_feedback_tti:
+            self._feedback_attempts.clear()
+            self._last_feedback_tti = rx_tti
+        self._feedback_attempts.add(attempt)
+        return DlHarqFeedback(tb_id, block.harq_id, rx_tti, status)
 
     def SINR_TO_CQI(self, SINR: float) -> int:
         """
