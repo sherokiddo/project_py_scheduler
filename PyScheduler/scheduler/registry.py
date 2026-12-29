@@ -44,6 +44,7 @@ class SchedulerSpec:
                 if self.custom_policy is not None or self.scheduler_cls is not None:
                     raise ValueError("pair mode cannot specify a custom policy or legacy scheduler")
                 _require_method(self.ranker, "rank")
+                _require_method(self.allocator, "prefilter")
                 _require_method(self.allocator, "allocate")
                 if getattr(self.allocator, "requires_multiplexing", False) and self.multiplexing is None:
                     raise ValueError("This allocator requires a multiplexing policy")

@@ -133,18 +133,20 @@ class SchedulerInterface:
             ValueError: Если алгоритм неизвестен
         """
         spec, scheduler_cls = _resolve_scheduler(algorithm)
-        if spec.mode == "custom":
-            return SchedulerInterface(
-                lte_grid, bs, custom_policy=spec.custom_policy(), algorithm_name=algorithm,
-                multiplexing=spec.multiplexing() if spec.multiplexing else None, **kwargs,
-            )
-        if spec.mode == "legacy":
-            return scheduler_cls(lte_grid, bs, **kwargs)
-        return scheduler_cls(
-            lte_grid, bs, ranker=spec.ranker(), allocator=spec.allocator(),
-            multiplexing=spec.multiplexing() if spec.multiplexing else None,
-            algorithm_name=algorithm, **kwargs,
-        )
+        match spec.mode:
+            case "custom":
+                return SchedulerInterface(
+                    lte_grid, bs, custom_policy=spec.custom_policy(), algorithm_name=algorithm,
+                    multiplexing=spec.multiplexing() if spec.multiplexing else None, **kwargs,
+                )
+            case "legacy":
+                return scheduler_cls(lte_grid, bs, **kwargs)
+            case "pair":
+                return scheduler_cls(
+                    lte_grid, bs, ranker=spec.ranker(), allocator=spec.allocator(),
+                    multiplexing=spec.multiplexing() if spec.multiplexing else None,
+                    algorithm_name=algorithm, **kwargs,
+                )
 
     @staticmethod
     def available_algorithms():
@@ -211,7 +213,7 @@ class SchedulerInterface:
                     multiplexing = spec.multiplexing()
         if (ranker is None) != (allocator is None):
             raise ValueError("ranker and allocator must be provided together")
-        if allocator is not None and allocator.requires_multiplexing and multiplexing is None:
+        if getattr(allocator, "requires_multiplexing", False) and multiplexing is None:
             raise ValueError("This allocator requires a multiplexing policy")
         if multiplexing is not None and not callable(getattr(multiplexing, "multiplex", None)):
             raise TypeError("Invalid multiplexing policy")
@@ -225,7 +227,7 @@ class SchedulerInterface:
         self._allocator = allocator
         if isinstance(ranker, GroupedStrategy) and isinstance(allocator, GroupedStrategy):
             allocator.share_grouping(ranker)
-        self._has_rr_state = bool(allocator is not None and allocator.uses_rr_state)
+        self._has_rr_state = bool(getattr(allocator, "uses_rr_state", False))
         self._active_views = None
         self._tti_binding = None
         self._bound_bs = bs
@@ -328,7 +330,7 @@ class SchedulerInterface:
     def prefilter_strategy(self) -> Optional["ResourcePrefilter"]:
         """Совместимый доступ к единственному предфильтру алгоритма."""
         if self._allocator is not None:
-            return self._allocator.prefilter_strategy
+            return getattr(self._allocator, "prefilter_strategy", None)
         return self._legacy_prefilter
 
     @prefilter_strategy.setter
@@ -1120,7 +1122,9 @@ class SchedulerInterface:
     def _on_pdcch_blocked_all(self, eligible_count: int) -> None:
         """Хук обработки полного отказа PDCCH для всех UE в TTI."""
         if self._allocator is not None:
-            self._allocator.on_pdcch_blocked_all(eligible_count, self._rw_state_view)
+            on_blocked = getattr(self._allocator, "on_pdcch_blocked_all", None)
+            if callable(on_blocked):
+                on_blocked(eligible_count, self._rw_state_view)
 
     def _complete_empty_dl_tti(self, users: List[Dict], *, preserve_pdcch_blocked: bool = False) -> Dict:
         """Завершить TTI без назначений и учесть нулевую передачу.
@@ -1327,7 +1331,8 @@ class SchedulerInterface:
                 else:
                     if self._has_rr_state:
                         pending = replace(self.state, ue_last_served=self.state.ue_last_served.copy())
-                    raw = self._allocator.allocate_result(
+                    allocate_fn = getattr(self._allocator, "allocate_result", self._allocator.allocate)
+                    raw = allocate_fn(
                         tti, ues_with_pdcch, eligible_ues,
                         replace(views, grid=grid),
                         LegacyStateView(pending) if pending is not None else self._rw_state_view,
@@ -1336,7 +1341,7 @@ class SchedulerInterface:
                 reserved_count = len(grid.acquired)
                 result = _validate_allocation(
                     raw, eligible, grid, views, proposal=proposal, multiplexing=self._multiplexing,
-                    subband=proposal or "SB" in self._allocator.channel_awareness,
+                    subband=proposal or "SB" in getattr(self._allocator, "channel_awareness", ()),
                     mcs_by_ue=self._mcs_by_ue or None,
                 )
                 self._assert_tti_binding()
