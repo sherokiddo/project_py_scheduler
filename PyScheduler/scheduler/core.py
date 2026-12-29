@@ -32,6 +32,7 @@ from .contracts import (
     UserRanker,
     _ReadOnlyGridView,
     _sigmoid_delay_function,
+    _validate_grouping_parameter,
 )
 from .rankers import BestCQIRanker
 from .registry import SCHEDULER_REGISTRY, SchedulerSpec, scheduler_spec
@@ -1926,7 +1927,9 @@ class BasicQosAwareScheduler(SchedulerInterface):
 
     @grouping_parameter.setter
     def grouping_parameter(self, value):
-        self._ranker.grouping_parameter = value
+        validated = _validate_grouping_parameter(value)
+        self._ranker.grouping_parameter = validated
+        self._allocator.grouping_parameter = validated
 
     @property
     def metric_mode(self):

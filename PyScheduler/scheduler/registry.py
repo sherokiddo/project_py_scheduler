@@ -13,7 +13,6 @@ from .allocators import (
     RRCyclicAllocator,
     TDGreedyAllocator,
 )
-from .contracts import ResourceAllocator
 from .policies import QosMultiplexingPolicy
 from .rankers import (
     BasicQosAwareRanker,
@@ -40,26 +39,24 @@ class SchedulerSpec:
     scheduler_cls: Optional[type] = None
 
     def __post_init__(self) -> None:
-        if self.mode == "pair":
-            if self.custom_policy is not None or self.scheduler_cls is not None:
-                raise ValueError("pair mode cannot specify a custom policy or legacy scheduler")
-            if self.allocator is None:
-                raise ValueError("pair mode requires an allocator")
-            if not isinstance(self.allocator, type) or not issubclass(self.allocator, ResourceAllocator):
-                raise TypeError("pair mode requires a ResourceAllocator class")
-            if self.allocator.requires_multiplexing and self.multiplexing is None:
-                raise ValueError("This allocator requires a multiplexing policy")
-            _require_method(self.ranker, "rank")
-        elif self.mode == "legacy":
-            if any(x is not None for x in (self.ranker, self.allocator, self.multiplexing, self.custom_policy)):
-                raise ValueError("legacy mode only accepts scheduler_cls")
-            _require_method(self.scheduler_cls, "schedule")
-        elif self.mode == "custom":
-            if self.ranker is not None or self.allocator is not None or self.scheduler_cls is not None:
-                raise ValueError("custom mode cannot specify a pair or legacy scheduler")
-            _require_method(self.custom_policy, "propose")
-        else:
-            raise ValueError(f"Unknown scheduler mode: {self.mode!r}")
+        match self.mode:
+            case "pair":
+                if self.custom_policy is not None or self.scheduler_cls is not None:
+                    raise ValueError("pair mode cannot specify a custom policy or legacy scheduler")
+                _require_method(self.ranker, "rank")
+                _require_method(self.allocator, "allocate")
+                if getattr(self.allocator, "requires_multiplexing", False) and self.multiplexing is None:
+                    raise ValueError("This allocator requires a multiplexing policy")
+            case "legacy":
+                if any(x is not None for x in (self.ranker, self.allocator, self.multiplexing, self.custom_policy)):
+                    raise ValueError("legacy mode only accepts scheduler_cls")
+                _require_method(self.scheduler_cls, "schedule")
+            case "custom":
+                if self.ranker is not None or self.allocator is not None or self.scheduler_cls is not None:
+                    raise ValueError("custom mode cannot specify a pair or legacy scheduler")
+                _require_method(self.custom_policy, "propose")
+            case _:
+                raise ValueError(f"Unknown scheduler mode: {self.mode!r}")
         if self.multiplexing is not None:
             _require_method(self.multiplexing, "multiplex")
 

@@ -329,15 +329,19 @@ class MultiplexingPolicy(Protocol):   # структурная типизаци�
 ### 5.6 Реестр: legacy-route, пары стратегий, экспериментальный путь
 
 ```python
-SCHEDULER_REGISTRY: Dict[str, Descriptor]
+@dataclass(frozen=True, slots=True)
+class SchedulerSpec:
+    mode: Literal["pair", "legacy", "custom"]
+    ranker: Optional[type] = None
+    allocator: Optional[type] = None
+    multiplexing: Optional[type] = None
+    custom_policy: Optional[type] = None
+    scheduler_cls: Optional[type] = None
 
-Descriptor = ('pair',  RankerCls, AllocatorCls[, MultiplexingCls])  # стандартный путь; 4-й элемент — компонент мультиплексирования (v4, только QoS, 5.3)
-           | ('custom', CustomSchedulingPolicyCls)       # экспериментальный путь (v4: propose→validate→commit)
-           | ('legacy', LegacySchedulerCls)              # маршрут на старую реализацию (R5)
-
-# на этапе M3 все восемь имён — ('legacy', <текущий класс>);
-# по мере миграции имена по одному переключаются на ('pair', ...)
+SCHEDULER_REGISTRY: Dict[str, SchedulerSpec | Tuple]
 ```
+
+Встроенные записи реестра хранятся как `SchedulerSpec` (экспортируется из `scheduler` и `SCHEDULER`). Валидация `__post_init__` проверяет совместимость полей через `match self.mode` и структурную совместимость классов по требуемым методам (`rank`, `allocate`, `schedule`, `propose`, `multiplex`): обязательного наследования от `ResourceAllocator` для внешних аллокаторов не требуется, если класс реализует контракт `allocate` (и, при необходимости, флаг `requires_multiplexing`). Для обратной совместимости внешних стратегий функция `scheduler_spec(algorithm)` продолжает принимать прежние кортежные дескрипторы `('pair', RankerCls, AllocatorCls[, MultiplexingCls])`, `('custom', PolicyCls[, MultiplexingCls])` и `('legacy', LegacySchedulerCls)` и преобразует их в `SchedulerSpec`.
 
 `SchedulerInterface.create` (:235) строит объект по дескриптору; неизвестное имя — прежняя ошибка `ValueError: Unknown algorithm` (:268). Все восемь текущих имён, включая `'BasicQosAware'`/`'QosAware'` (:262–263), сохраняются — обратная совместимость с `SchedulerConfig` (SIMULATION_MANAGER.py:1044) не требует переписывания ядра (совместимость подтверждается при интеграции). Список `available_algorithms()` (:277) приводится к ключам реестра — сейчас он расходится с ключами фабрики ([BUG-SCH-010](../audit.md#bug-sch-010)). Публичная фабрика и список допустимых имён не меняются; расширение внутреннего реестра новыми видами дескрипторов правок оркестратора не требует.
 
